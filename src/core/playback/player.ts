@@ -1,6 +1,7 @@
-import { reactive } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import {
   allProviders,
+  searchProviders,
   invokeProvider,
   notify,
   registerHostHooks,
@@ -18,10 +19,13 @@ import {
 import { toTrack, type Track } from '../track'
 import { matchCloudLyrics } from '../lyrics/cloud'
 import { normalizeTimedWords, type TimedLyricWord } from '../lyrics/timeline'
-import { playableUrl, providerForTrack } from './source'
-import { localLyricsText, localPlaybackUrl } from '../downloads'
-import { parseLrcText } from '../lyrics/local'
+import { playableSource, providerForTrack, trackQualityCandidates } from './source'
+import { localUrlFor } from '../downloads'
+import { cachedAudioUrl } from '../cache/audioCache'
 import { logEvent } from '../logs'
+import { isWebDavTrack } from '../sync/webdavMedia'
+import { qualityLabel } from '../quality'
+import { sourcesOf, sameRecording, sourceKey, sourceLabel, withSources } from '../trackGrouping'
 
 export type { Track } from '../track'
 export { toTrack }
@@ -60,9 +64,22 @@ export const playerState = reactive({
 
 let audio: HTMLAudioElement | null = null
 let resolveToken = 0
+let playbackController: AbortController | null = null
 let startPending = false
+/**
+ * 新音源已经设进 <audio>、但它的 metadata 还没到时为 true。
+ *
+ * 这段时间里 audio.currentTime 还停在上一首的位置（Chrome 在 metadata 到达前
+ * 不会把时间轴切过去），谁读它谁就拿到旧进度：时钟会把旧位置写回 playerState，
+ * 随后的 loadedmetadata 又拿这个旧位置去 seek，于是新歌一开口就从旧歌的进度开始。
+ * 所以加载期间一律不读也不写进度，只认 startPlayback 给的目标位置。
+ */
+let awaitingLoad = false
 let pendingStartSeek = 0
 let reloadRequired = false
+let intentionalPause = false
+let autoResumeAttempts = 0
+let autoResumeTimer: ReturnType<typeof setTimeout> | null = null
 let blobUrl: string | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let wakeLock: any = null
@@ -79,16 +96,32 @@ function clearLoadTimer(): void {
 /** Stops the shared audio element and drops its current source. */
 function detachAudioSource(): void {
   if (!audio) return
+  intentionalPause = true
+  awaitingLoad = false
   audio.pause()
   audio.removeAttribute('src')
   audio.load()
 }
 
 /** Cancels an in-flight start when the user presses pause before it begins. */
+function scheduleMixResume(): void {
+  if (!settingsState.allowAudioMix || autoResumeAttempts >= 2 || !audio) return
+  if (autoResumeTimer) clearTimeout(autoResumeTimer)
+  autoResumeAttempts += 1
+  autoResumeTimer = setTimeout(() => {
+    autoResumeTimer = null
+    if (!settingsState.allowAudioMix || intentionalPause || !audio || audio.ended || !audio.paused) return
+    logEvent('warn', 'PLAYER', '混音模式：系统暂停了音频，尝试恢复', `第 ${autoResumeAttempts} 次`)
+    void audio.play().catch(() => undefined)
+  }, 350)
+}
+
 function cancelPendingStart(): boolean {
   if (!startPending) return false
+  intentionalPause = true
   startPending = false
   resolveToken += 1
+  playbackController?.abort(); playbackController = null
   clearLoadTimer()
   playerState.loading = false
   playerState.playing = false
@@ -134,6 +167,21 @@ export function currentTrack(): Track | undefined {
   return playerState.queue[playerState.index]
 }
 
+/**
+ * 设置里切换「岛歌词兼容」后，让原生按新开关重算媒体标题。
+ * 播放中靠进度同步就能生效，这里补的是暂停状态下的那一次。
+ */
+export function refreshBackgroundMetadata(): void {
+  const track = currentTrack()
+  if (!track) return
+  syncBackgroundAudio(
+    track,
+    playerState.playing,
+    playerState.currentTime * 1000,
+    playerState.duration * 1000
+  )
+}
+
 function writePlayerState(): void {
   try {
     localStorage.setItem(
@@ -162,7 +210,13 @@ export function savePlaybackState(): void {
     saveTimer = null
   }
   // timeupdate can be throttled in the background; read the element directly.
-  if (audio && !startPending && audio.getAttribute('src') && Number.isFinite(audio.currentTime)) {
+  if (
+    audio &&
+    !startPending &&
+    !awaitingLoad &&
+    audio.getAttribute('src') &&
+    Number.isFinite(audio.currentTime)
+  ) {
     playerState.currentTime = audio.currentTime
   }
   writePlayerState()
@@ -185,12 +239,14 @@ export function restorePlayer(): void {
     playerState.loading = false
     playerState.playing = false
     playerState.error = ''
+    intentionalPause = true
     audio!.volume = playerState.volume
     // The previous audio source does not survive a restart; make sure an old
     // play() cannot leave the UI spinning on an empty element.
     audio!.pause()
     audio!.removeAttribute('src')
     audio!.load()
+    awaitingLoad = false
     if (currentTrack()) {
       attachMediaSession(currentTrack()!)
       void loadLyrics(currentTrack()!)
@@ -199,8 +255,44 @@ export function restorePlayer(): void {
 }
 
 let clockRaf: number | null = null
-let clockMedia = -1
-let clockAt = 0
+let clockBaseMedia = 0
+let clockBaseAt = 0
+
+function clockRate(): number {
+  const rate = Number(audio?.playbackRate)
+  return Number.isFinite(rate) && rate > 0 ? rate : 1
+}
+
+function clampMediaTime(value: number): number {
+  const duration = playerState.duration
+  return Math.max(0, duration > 0 ? Math.min(value, duration) : value)
+}
+
+/**
+ * 用本地单调时钟推进播放位置，只在真实漂移/拖动时回到 audio.currentTime。
+ * 不能用 timeupdate 直接覆盖 currentTime：WebView 的该事件约 250ms 一次，
+ * 每次都回写会让歌词出现“跳一下、停一下”的锯齿，倍速时更明显。
+ */
+function smoothMediaTime(media: number, now: number): number {
+  if (!clockBaseAt) {
+    clockBaseMedia = media
+    clockBaseAt = now
+    return media
+  }
+  const predicted = clockBaseMedia + ((now - clockBaseAt) / 1000) * clockRate()
+  const drift = media - predicted
+  // 4Hz 的 currentTime 步进本身约 250ms；只修正真正的 seek/卡顿。
+  if (drift > 0.12 || drift < -0.45) {
+    clockBaseMedia = media
+    clockBaseAt = now
+    return media
+  }
+  return predicted
+}
+
+function applyMediaClock(media: number): void {
+  playerState.currentTime = clampMediaTime(smoothMediaTime(media, performance.now()))
+}
 
 /**
  * 逐帧推进歌词时钟。
@@ -213,17 +305,14 @@ function tickClock(): void {
   clockRaf = null
   if (!audio || !playerState.playing) return
   const now = performance.now()
-  const media = Number.isFinite(audio.currentTime) ? audio.currentTime : playerState.currentTime
-  if (media !== clockMedia) {
-    clockMedia = media
-    clockAt = now
-    playerState.currentTime = media
-  } else if (clockAt) {
-    const elapsed = Math.min(400, Math.max(0, now - clockAt)) / 1000
-    const extrapolated = media + elapsed * (audio.playbackRate || 1)
-    const duration = playerState.duration
-    playerState.currentTime = Math.max(0, duration > 0 ? Math.min(extrapolated, duration) : extrapolated)
+  if (awaitingLoad) {
+    // 新音源还没就位：audio.currentTime 仍是上一首的位置，别写回界面。
+    updateActiveLyric()
+    clockRaf = requestAnimationFrame(tickClock)
+    return
   }
+  const media = Number.isFinite(audio.currentTime) ? audio.currentTime : clockBaseMedia
+  playerState.currentTime = clampMediaTime(smoothMediaTime(media, now))
   updateActiveLyric()
   clockRaf = requestAnimationFrame(tickClock)
 }
@@ -241,8 +330,8 @@ function stopClock(): void {
 }
 
 function resetClock(): void {
-  clockMedia = -1
-  clockAt = 0
+  clockBaseMedia = Number.isFinite(audio?.currentTime) ? audio!.currentTime : playerState.currentTime
+  clockBaseAt = performance.now()
 }
 
 export function initPlayer(): void {
@@ -262,7 +351,9 @@ export function initPlayer(): void {
     }
   })
   audio.addEventListener('pause', () => {
+    const wasPlaying = playerState.playing
     playerState.playing = false
+    if (Number.isFinite(audio!.currentTime)) playerState.currentTime = audio!.currentTime
     stopClock()
     persist()
     void syncWakeLock()
@@ -271,11 +362,14 @@ export function initPlayer(): void {
       const position = Number.isFinite(audio!.currentTime) ? audio!.currentTime : playerState.currentTime
       syncBackgroundAudio(track, false, position * 1000, playerState.duration * 1000)
     }
+    if (wasPlaying && !intentionalPause && settingsState.allowAudioMix && !audio!.ended &&
+        !startPending && !awaitingLoad && audio!.getAttribute('src')) scheduleMixResume()
   })
   audio.addEventListener('timeupdate', () => {
     // Ignore progress from the previous track while a new source is loading.
-    if (!audio || startPending || !audio.getAttribute('src')) return
-    playerState.currentTime = audio.currentTime
+    if (!audio || startPending || awaitingLoad || !audio.getAttribute('src')) return
+    if (playerState.playing) applyMediaClock(audio.currentTime)
+    else playerState.currentTime = audio.currentTime
     // 暂停/后台时 rAF 时钟不跑，这里补一次高亮，保证 seek 后歌词立刻跟上。
     updateActiveLyric()
     updatePositionState()
@@ -297,8 +391,11 @@ export function initPlayer(): void {
   })
   audio.addEventListener('playing', startClock)
   audio.addEventListener('ended', stopClock)
+  audio.addEventListener('error', () => {
+    awaitingLoad = false
+  })
   audio.addEventListener('durationchange', () => {
-    if (!audio) return
+    if (!audio || awaitingLoad) return
     playerState.duration = Number.isFinite(audio.duration) ? audio.duration : playerState.duration
   })
   audio.addEventListener('loadedmetadata', () => {
@@ -308,11 +405,6 @@ export function initPlayer(): void {
       : currentTrack()?.durationMs
         ? currentTrack()!.durationMs / 1000
         : 0
-    if (playerState.currentTime > 0.5) {
-      try {
-        audio.currentTime = playerState.currentTime
-      } catch {}
-    }
   })
   audio.addEventListener('waiting', () => {
     playerState.loading = true
@@ -331,7 +423,19 @@ export function initPlayer(): void {
   })
   audio.addEventListener('error', () => {
     playerState.loading = false
-    if (!audio?.src) return
+    if (!audio?.src || startPending) return
+    const track = currentTrack()
+    if (track && !playerState.quality && track.pluginId !== 'local' && !isWebDavTrack(track)) {
+      try {
+        const choices = trackQualityCandidates(track)
+        const used = choices.indexOf(playerState.resolvedQuality || undefined)
+        const lower = used >= 0 ? choices.slice(used + 1) : []
+        if (lower.length) {
+          void startPlayback(track, playerState.currentTime, true, lower).catch(() => {})
+          return
+        }
+      } catch { /* The owning source may have been disabled meanwhile. */ }
+    }
     playerState.error = '音频加载失败，请尝试切换音质或音源'
     playerState.playing = false
     logEvent(
@@ -378,6 +482,13 @@ function updatePositionState(): void {
   } catch {}
 }
 
+watch(() => currentTrack()?.artwork, () => {
+  const track = currentTrack()
+  if (track) { attachMediaSession(track); syncBackgroundAudio(track, playerState.playing, playerState.currentTime * 1000, playerState.duration * 1000) }
+})
+
+watch(() => settingsState.allowAudioMix, refreshBackgroundMetadata)
+
 function attachMediaSession(track: Track): void {
   if (!('mediaSession' in navigator)) return
   try {
@@ -403,13 +514,22 @@ function absoluteArtwork(url: string): string {
   return new URL(url, location.href).href
 }
 
-async function resolvePlaybackUrl(track: Track): Promise<string> {
-  const local = await localPlaybackUrl(track)
+async function resolvePlaybackUrls(track: Track, quality = playerState.quality, signal?: AbortSignal): Promise<{ url: string; fallbackUrl: string }> {
+  const local = localUrlFor(track)
   if (local) {
     playerState.resolvedQuality = 'local'
-    return local
+    return { url: local, fallbackUrl: '' }
   }
-  return playableUrl(track, playerState.quality)
+  const source = await playableSource(track, quality, signal)
+  signal?.throwIfAborted()
+  const remote = source.url
+  playerState.resolvedQuality = source.quality || quality || ''
+  // 本机音乐已经是 127.0.0.1 直出，再套一层缓存代理没有意义，还会白占磁盘。
+  if (track.pluginId === 'local' || !settingsState.playbackCache) {
+    return { url: remote, fallbackUrl: '' }
+  }
+  const cached = await cachedAudioUrl(remote)
+  return { url: cached, fallbackUrl: cached === remote ? '' : remote }
 }
 
 function releaseBlob(): void {
@@ -419,56 +539,22 @@ function releaseBlob(): void {
   }
 }
 
-function normalizeForMatch(value: string): string {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/[\s\-_.·()[\]【】]/g, '')
-}
-
-/** Finds the same song on another enabled provider after a playback failure. */
-async function findFallbackTrack(track: Track): Promise<Track | null> {
+/** Only selected/running sources; exact recording checks prevent unrelated covers being substituted. */
+async function findFallbackTrack(track: Track, attempted: Set<string>, searched: Set<string>): Promise<Track | null> {
   if (!settingsState.autoSourceFallback) return null
-  const title = normalizeForMatch(track.title)
-  const artist = normalizeForMatch(track.artist)
-  if (!title) return null
-  const providers = allProviders().filter(
-    (provider) =>
-      provider.providerId !== track.providerId &&
-      provider.methods.includes('tracks.search')
-  )
-  for (const provider of providers) {
+  const eligible = searchProviders().filter(p => !attempted.has(sourceKey(p)) && p.methods.includes('tracks.search') && p.methods.includes('tracks.resolve'))
+  const known = sourcesOf(track)
+  for (const source of known) if (eligible.some(p=>p.pluginId===source.pluginId&&p.providerId===source.providerId) && sameRecording(track,source)) return withSources(source,known)
+  for (const provider of eligible) {
+    if (searched.has(sourceKey(provider))) continue
+    searched.add(sourceKey(provider))
+    const controller = new AbortController(), timer = setTimeout(()=>controller.abort(),12_000)
     try {
-      const page = await invokeProvider(provider, 'tracks.search', [
-        {
-          query: `${track.title} ${track.artist}`.trim(),
-          kinds: ['track'],
-          filters: {},
-          limit: 10
-        }
-      ])
-      const matches = (page?.items ?? [])
-        .filter((item: any) => item.ref?.kind === 'track')
-        .map((item: any) => toTrack(item, provider))
-        .filter((candidate: Track) => {
-          const candidateTitle = normalizeForMatch(candidate.title)
-          const candidateArtist = normalizeForMatch(candidate.artist)
-          return (
-            (candidateTitle === title ||
-              candidateTitle.includes(title) ||
-              title.includes(candidateTitle)) &&
-            (!artist ||
-              candidateArtist.includes(artist) ||
-              artist.includes(candidateArtist))
-          )
-        })
-      if (matches.length) {
-        return (
-          matches.find((candidate: Track) => candidate.artist === track.artist) ?? matches[0]
-        )
-      }
-    } catch {
-      // Try the next provider.
-    }
+      const page = await invokeProvider(provider,'tracks.search',[{query:`${track.title} ${track.artist}`.trim(),kinds:['track'],filters:{},limit:10}],controller.signal)
+      const candidate = (page?.items || []).filter((x:any)=>x.ref?.kind==='track').map((x:any)=>toTrack(x,provider)).find((t:Track)=>sameRecording(track,t))
+      if (candidate) return withSources(candidate,[...known,candidate])
+    } catch { /* This source failed this lookup; continue without looping back to it. */ }
+    finally { clearTimeout(timer) }
   }
   return null
 }
@@ -476,63 +562,100 @@ async function findFallbackTrack(track: Track): Promise<Track | null> {
 async function startPlayback(
   track: Track,
   seekTo = 0,
-  allowFallback = true
+  allowFallback = true,
+  remainingQualities?: Array<string | undefined>,
+  attempted = new Set<string>(),
+  searched = new Set<string>()
 ): Promise<void> {
   if (!audio) initPlayer()
+  intentionalPause = false
+  autoResumeAttempts = 0
+  attempted.add(sourceKey(track))
+  playbackController?.abort()
   const token = ++resolveToken
   startPending = true
   pendingStartSeek = seekTo
   reloadRequired = false
   playerState.loading = true
   playerState.error = ''
+  playerState.resolvedQuality = ''
   playerState.currentTime = seekTo
+  // 从这里开始到新源 metadata 到达，进度条只认 seekTo，不许读旧的 audio.currentTime。
+  awaitingLoad = true
   clearLoadTimer()
-  loadTimer = setTimeout(() => {
-    if (token !== resolveToken || !playerState.loading) return
-    startPending = false
-    detachAudioSource()
-    releaseBlob()
-    playerState.loading = false
-    playerState.playing = false
-    playerState.error = '加载超时，请重试或切换音源'
-    logEvent('error', 'PLAYER', playerState.error, `歌曲：${track.title} / ${track.artist}`)
-  }, 25_000)
   playerState.duration = track.durationMs ? track.durationMs / 1000 : 0
   playerState.lyrics = []
   playerState.lyricSource = ''
   playerState.activeLyric = -1
   syncBackgroundLyrics(track, [])
   attachMediaSession(track)
+  logEvent(
+    'info',
+    'PLAYER',
+    `开始播放：${track.title}${track.artist ? ' · ' + track.artist : ''}`,
+    `provider=${track.providerId}；plugin=${track.pluginId ?? ''}；ref.kind=${String(
+      (track.ref as any)?.kind ?? ''
+    )}；ref.id=${String((track.ref as any)?.id ?? '')}；seek=${seekTo}；duration=${Math.round(
+      (track.durationMs ?? 0) / 1000
+    )}s`
+  )
   void loadLyrics(track)
   try {
-    const url = await resolvePlaybackUrl(track)
+    const qualities = localUrlFor(track) || track.pluginId === 'local' || isWebDavTrack(track) ? [undefined] : remainingQualities || trackQualityCandidates(track, playerState.quality)
+    for (let index = 0; index < qualities.length; index++) {
+      const quality = qualities[index]
+      if (token !== resolveToken) return
+      playerState.resolvedQuality = quality || ''
+      const controller = new AbortController(); playbackController = controller
+      let rejectAbort: (reason: unknown) => void = () => {}
+      const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject })
+      const onAbort = () => rejectAbort(controller.signal.reason || new Error('播放已取消'))
+      controller.signal.addEventListener('abort', onAbort, { once:true })
+      const timer = setTimeout(() => controller.abort(new Error(`${qualityLabel(quality)}音质加载超时`)), isWebDavTrack(track) ? 60_000 : 12_000)
+      try {
+        await Promise.race([aborted, (async () => {
+          const { url, fallbackUrl } = await resolvePlaybackUrls(track, quality, controller.signal)
+          controller.signal.throwIfAborted()
+          if (token !== resolveToken) return
+          releaseBlob(); if (url.startsWith('blob:')) blobUrl = url
+          audio!.src = url; applyPlaybackRate()
+          audio!.addEventListener('loadedmetadata', () => {
+            if (token !== resolveToken || controller.signal.aborted) return
+            awaitingLoad = false
+            if (seekTo > 0) { try { audio!.currentTime = seekTo } catch {} }
+            resetClock()
+          }, { once:true })
+          try { await audio!.play() }
+          catch (error) {
+            controller.signal.throwIfAborted()
+            if (!fallbackUrl || token !== resolveToken) throw error
+            logEvent('warn', 'PLAYER', '本机播放缓存不可用，改用原始音频地址', String(error))
+            audio!.src = fallbackUrl; applyPlaybackRate(); await audio!.play()
+          }
+          controller.signal.throwIfAborted()
+        })()])
+        if (token !== resolveToken) return
+        if (index > 0) notify(`自动音质已回落至${qualityLabel(playerState.resolvedQuality)}`)
+        break
+      } catch (error) {
+        if (token !== resolveToken) return
+        controller.abort(); detachAudioSource(); releaseBlob()
+        if (index === qualities.length - 1) throw error
+        awaitingLoad = true; playerState.playing = false; playerState.loading = true
+        logEvent('warn', 'PLAYER', `${qualityLabel(quality)}不可用，尝试较低音质`, String(error))
+      } finally {
+        clearTimeout(timer); controller.signal.removeEventListener('abort', onAbort)
+        if (playbackController === controller) playbackController = null
+      }
+    }
+    // 旧请求不再拥有共享 audio，即使新歌曲用了同一 URL 也不能暂停它。
+    // 用户主动取消已由 cancelPendingStart() 停止并卸载音源。
     if (token !== resolveToken) return
-    releaseBlob()
-    if (url.startsWith('blob:')) blobUrl = url
-    audio!.src = url
-    const sourceUrl = audio!.src
-    if (seekTo > 0) {
-      audio!.addEventListener(
-        'loadedmetadata',
-        () => {
-          try {
-            audio!.currentTime = seekTo
-          } catch {}
-        },
-        { once: true }
-      )
-    }
-    await audio!.play()
-    if (token !== resolveToken) {
-      // Pause was pressed while the source was resolving. Don't touch a
-      // source that a newer start has already taken over.
-      if (audio!.src === sourceUrl) audio!.pause()
-      return
-    }
     clearLoadTimer()
     startPending = false
     playerState.playing = true
     playerState.loading = false
+    playerState.error = ''
     startBackgroundAudio(
       track,
       true,
@@ -551,7 +674,7 @@ async function startPlayback(
     playerState.playing = false
     if (allowFallback && settingsState.autoSourceFallback) {
       playerState.loading = true
-      const fallback = await findFallbackTrack(track)
+      const fallback = await findFallbackTrack(track, attempted, searched)
       if (token === resolveToken && fallback) {
         const index = playerState.queue.findIndex(
           (item) => item.id === track.id && item.providerId === track.providerId
@@ -560,12 +683,12 @@ async function startPlayback(
         logEvent(
           'warn',
           'PLAYER',
-          `「${track.title}」播放失败，已切换到 ${fallback.providerName}`,
-          `原音源：${track.providerName} → ${fallback.providerName}`
+          `「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`,
+          `原来源：${sourceLabel(track)} → ${sourceLabel(fallback)}`
         )
-        notify(`「${track.title}」播放失败，已切换到 ${fallback.providerName}`)
+        notify(`「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`)
         persist()
-        await startPlayback(fallback, seekTo, false)
+        await startPlayback(fallback, seekTo, true, undefined, attempted, searched)
         return
       }
       playerState.loading = false
@@ -631,6 +754,8 @@ export async function togglePlay(): Promise<void> {
     return
   }
   if (audio.paused) {
+    intentionalPause = false
+    autoResumeAttempts = 0
     try {
       await audio.play()
     } catch (error: any) {
@@ -638,6 +763,7 @@ export async function togglePlay(): Promise<void> {
       logEvent('error', 'PLAYER', '继续播放失败', error?.stack || error?.message || error)
     }
   } else {
+    intentionalPause = true
     audio.pause()
   }
   updatePositionState()
@@ -658,6 +784,8 @@ export async function resume(): Promise<void> {
     return
   }
   if (audio && audio.paused) {
+    intentionalPause = false
+    autoResumeAttempts = 0
     try {
       await audio.play()
     } catch {}
@@ -665,6 +793,7 @@ export async function resume(): Promise<void> {
 }
 
 export function pause(): void {
+  intentionalPause = true
   cancelPendingStart()
   audio?.pause()
 }
@@ -937,21 +1066,50 @@ function normalizePluginLyrics(document: any): LyricLine[] {
   })
 }
 
-/** Fetches lyrics for a track without touching player state. */
-export async function fetchLyricLines(track: Track): Promise<LyricLine[]> {
-  const provider = providerForTrack(track)
-  if (provider) {
+/** 歌名比较用的宽松形态：去掉空格、标点与常见后缀。 */
+function lyricTitleKey(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[（(][^）)]*[）)]/g, '')
+    .replace(/\s*-\s*.*$/, '')
+    .replace(/[\s\-_/\\()[\]{}（）【】「」《》"'’“”·.,，。!！?？:：;；&+~`|]/g, '')
+}
+
+/**
+ * 导入歌单里的曲目 ref 可能只是重建出来的（缺少插件内部的额外字段），
+ * 直接取歌词会拿空。这里用歌名+歌手再搜一次，拿搜索结果里的完整 ref 重试。
+ */
+async function lyricsBySearch(provider: ProviderHandle, track: Track): Promise<LyricLine[]> {
+  if (!provider.methods.includes('tracks.search') || !provider.methods.includes('tracks.lyrics')) {
+    return []
+  }
+  const query = `${track.title} ${track.artist}`.trim()
+  if (!query) return []
+  const wanted = lyricTitleKey(track.title)
+  let items: any[] = []
+  try {
+    const result = await invokeProvider(provider, 'tracks.search', [
+      { query, kinds: ['track'], filters: {}, limit: 10 }
+    ])
+    items = Array.isArray(result?.items) ? result.items : []
+  } catch {
+    return []
+  }
+  for (const item of items.slice(0, 8)) {
+    if (item?.ref?.kind !== 'track') continue
+    let candidate: Track
     try {
-      const document = await invokeProvider(provider, 'tracks.lyrics', [track.ref])
+      candidate = toTrack(item, provider)
+    } catch {
+      continue
+    }
+    // 只认歌名一致的，避免把同歌手的另一首歌的歌词贴上来。
+    if (!wanted || lyricTitleKey(candidate.title) !== wanted) continue
+    try {
+      const document = await invokeProvider(provider, 'tracks.lyrics', [candidate.ref])
       const lines = normalizePluginLyrics(document)
       if (lines.length) return lines
-    } catch {
-      // Fall through to the cloud lyric sources.
-    }
-  }
-  if (settingsState.cloudLyrics) {
-    const cloud = await matchCloudLyrics(track)
-    if (cloud?.lines.length) return cloud.lines
+    } catch {}
   }
   return []
 }
@@ -963,25 +1121,11 @@ async function loadLyrics(track: Track): Promise<void> {
   playerState.lyricSource = ''
   syncBackgroundLyrics(track, [])
   try {
-    const sidecar = await localLyricsText(track)
-    if (currentTrack()?.id !== track.id) return
-    const savedLines = sidecar ? parseLrcText(sidecar) : []
-    if (savedLines.length) {
-      playerState.lyrics = savedLines
-      playerState.lyricSource = '本地文件'
-      logEvent(
-        'info',
-        'LYRIC',
-        `歌词已加载：${savedLines.length} 行`,
-        'source=local（下载目录中的 .lrc 文件）'
-      )
-      syncBackgroundLyrics(track, playerState.lyrics)
-      updateActiveLyric()
-      return
-    }
     if (provider) {
       try {
+        const started = Date.now()
         const document = await invokeProvider(provider, 'tracks.lyrics', [track.ref])
+        const cost = Date.now() - started
         if (currentTrack()?.id !== track.id) return
         const lines = normalizePluginLyrics(document)
         if (lines.length) {
@@ -992,15 +1136,58 @@ async function loadLyrics(track: Track): Promise<void> {
             'info',
             'LYRIC',
             `歌词已加载：${lines.length} 行`,
-            `${lines[0].startTimeMs}ms → ${lastLine.endTimeMs ?? lastLine.startTimeMs}ms；source=plugin`
+            `${lines[0].startTimeMs}ms → ${lastLine.endTimeMs ?? lastLine.startTimeMs}ms；source=plugin；耗时 ${cost}ms`
           )
           syncBackgroundLyrics(track, playerState.lyrics)
           updateActiveLyric()
           return
         }
-      } catch {
-        // Fall through to the cloud lyric sources.
+        const recovered = await lyricsBySearch(provider, track)
+        if (currentTrack()?.id !== track.id) return
+        if (recovered.length) {
+          playerState.lyrics = recovered
+          playerState.lyricSource = 'plugin'
+          logEvent(
+            'info',
+            'LYRIC',
+            `歌词已加载：${recovered.length} 行`,
+            `source=plugin(按歌名重搜)；原 ref 取词为空`
+          )
+          syncBackgroundLyrics(track, playerState.lyrics)
+          updateActiveLyric()
+          return
+        }
+        logEvent(
+          'warn',
+          'LYRIC',
+          '插件没给歌词，改试云端歌词',
+          `provider=${provider.providerId}；ref.id=${String((track.ref as any)?.id ?? '')}`
+        )
+      } catch (error) {
+        logEvent(
+          'warn',
+          'LYRIC',
+          '插件取词失败，改试云端歌词',
+          `${error instanceof Error ? error.message : String(error)}；provider=${provider.providerId}`
+        )
+        const recovered = await lyricsBySearch(provider, track)
+        if (currentTrack()?.id !== track.id) return
+        if (recovered.length) {
+          playerState.lyrics = recovered
+          playerState.lyricSource = 'plugin'
+          logEvent('info', 'LYRIC', `歌词已加载：${recovered.length} 行`, 'source=plugin(按歌名重搜)')
+          syncBackgroundLyrics(track, playerState.lyrics)
+          updateActiveLyric()
+          return
+        }
       }
+    } else {
+      logEvent(
+        'warn',
+        'LYRIC',
+        '这首歌没有可用的音源插件，直接走云端歌词',
+        `provider=${track.providerId}；plugin=${track.pluginId ?? ''}`
+      )
     }
 
     if (settingsState.cloudLyrics) {
@@ -1018,7 +1205,16 @@ async function loadLyrics(track: Track): Promise<void> {
         )
         syncBackgroundLyrics(track, playerState.lyrics)
         updateActiveLyric()
+      } else {
+        logEvent(
+          'warn',
+          'LYRIC',
+          '这句也没找到同步歌词',
+          `${track.title} / ${track.artist}；歌词共享会保持空白`
+        )
       }
+    } else {
+      logEvent('warn', 'LYRIC', '云端歌词已关闭，且插件没有给出歌词', `${track.title} / ${track.artist}`)
     }
   } finally {
     if (currentTrack()?.id === track.id) playerState.lyricsLoading = false
@@ -1067,25 +1263,45 @@ export function updateActiveLyric(): void {
 }
 
 const HISTORY_KEY = 'ceru.history.v1'
+const historyRevision = ref(0)
 
 function addHistory(track: Track): void {
   try {
     const raw = localStorage.getItem(HISTORY_KEY)
     const list: Track[] = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(list)) throw new Error('播放记录格式错误')
     const filtered = list.filter(
       (item) => !(item.id === track.id && item.providerId === track.providerId)
     )
     filtered.unshift(track)
     localStorage.setItem(HISTORY_KEY, JSON.stringify(filtered.slice(0, 100)))
-  } catch {}
+    historyRevision.value++
+  } catch {
+    notify('播放记录保存失败，原记录未修改', 'error')
+  }
 }
 
 export function getHistory(): Track[] {
+  // Consumers such as computed(getHistory) update after every durable write.
+  void historyRevision.value
   try {
     const raw = localStorage.getItem(HISTORY_KEY)
-    return raw ? JSON.parse(raw) : []
+    const list = raw ? JSON.parse(raw) : []
+    return Array.isArray(list) ? list : []
   } catch {
     return []
+  }
+}
+
+/** Clear history only; favorites, playlists, audio and queue are untouched. */
+export function clearHistory(): boolean {
+  try {
+    localStorage.removeItem(HISTORY_KEY)
+    historyRevision.value++
+    return true
+  } catch {
+    notify('清空播放记录失败，原记录已保留', 'error')
+    return false
   }
 }
 
@@ -1163,4 +1379,30 @@ export function registerPlayerHostHooks(): void {
     },
     history: () => getHistory()
   })
+}
+
+/**
+ * Fetches lyric lines for a track without touching player state.
+ * Downloads use it to write .lrc sidecars and embed the lyrics, and it keeps the
+ * same plugin → search → cloud fallback chain the player uses.
+ */
+export async function fetchLyricLines(track: Track): Promise<LyricLine[]> {
+  const provider = providerForTrack(track)
+  if (provider) {
+    try {
+      const document = await invokeProvider(provider, 'tracks.lyrics', [track.ref])
+      const lines = normalizePluginLyrics(document)
+      if (lines.length) return lines
+      const recovered = await lyricsBySearch(provider, track)
+      if (recovered.length) return recovered
+    } catch {
+      const recovered = await lyricsBySearch(provider, track)
+      if (recovered.length) return recovered
+    }
+  }
+  if (settingsState.cloudLyrics) {
+    const cloud = await matchCloudLyrics(track)
+    if (cloud?.lines.length) return cloud.lines
+  }
+  return []
 }

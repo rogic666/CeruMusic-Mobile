@@ -1,7 +1,7 @@
 {
   "name": "ceru-music-mobile",
   "private": true,
-  "version": "2.6.0",
+  "version": "2.8.3",
   "upstreamVersion": "2.3.1",
   "description": "澜音 CeruMusic 手机版",
   "type": "module",
@@ -19,7 +19,15 @@
     "cap:open": "cap open android",
     "android:apk": "cd android && gradlew.bat assembleRelease",
     "check:upstream": "node scripts/check-upstream.mjs",
-    "release": "node scripts/release.mjs"
+    "release": "node scripts/release.mjs",
+    "test:search-motion": "node scripts/test-search-entry-motion.mjs",
+    "test:sheet-motion": "node scripts/test-sheet-motion.mjs",
+    "test:list-window": "node scripts/test-list-window.mjs",
+    "test:player-morph": "node scripts/test-player-morph.mjs",
+    "test:lyric-clock": "node scripts/test-lyric-clock.mjs",
+    "test:plugin-import": "node scripts/test-plugin-import.mjs",
+    "test:source-groups": "node scripts/test-source-groups.mjs",
+    "test:tab-motion": "node scripts/test-tab-motion.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^6.2.0",
@@ -37,7 +45,14 @@
     "ionicons": "^8.1.0",
     "pinia": "^2.3.1",
     "vue": "^3.5.13",
-    "vue-router": "^4.5.0"
+    "vue-router": "^4.5.0",
+    "fflate": "0.8.3",
+    "axios": "1.20.0",
+    "crypto-js": "4.2.0",
+    "cheerio": "1.0.0",
+    "he": "1.2.0",
+    "big-integer": "1.6.52",
+    "qs": "6.14.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.2.0",

@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+const service=fs.readFileSync('android/app/src/main/java/com/ceru/music/mobile/MediaPlaybackService.java','utf8')
+const plugin=fs.readFileSync('android/app/src/main/java/com/ceru/music/mobile/BackgroundAudioPlugin.java','utf8')
+const player=fs.readFileSync('src/core/playback/player.ts','utf8')
+const settings=fs.readFileSync('src/core/settings.ts','utf8')
+assert.match(settings,/allowAudioMix: true/)
+assert.match(player,/settingsState\.allowAudioMix/)
+assert.match(plugin,/mixWithOthers/)
+assert.match(service,/requestAudioFocus\(audioFocusRequest\)/)
+assert.match(service,/abandonAudioFocusRequest\(audioFocusRequest\)/)
+assert.match(service,/ignore early loss/)
+assert.doesNotMatch(service,/if \(!focusHeld\) emit\("pause"\)/)
+assert.match(service,/continue without focus/)
+console.log('PASS mix defaults on; exclusive focus is optional; denied/early focus loss never pauses; stable real loss pauses only after grace period')

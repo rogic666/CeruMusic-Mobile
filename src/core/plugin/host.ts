@@ -1,7 +1,23 @@
+import { LX_PLAYLIST_SOURCES, lxPlaylistImporters, parseLxPlaylistInput, listLxPlaylistCategories, listLxPlaylists, getLxPlaylist } from './lx-playlists'
+import { LX_HOME_SOURCES, listLxCharts, getLxChartTracks } from './lx-home'
 import { PluginCore, readPluginArtifact } from '@shiqianjiang/ceru-plugin-core'
 import { IframePluginSandbox } from './sandbox'
 import { requestRemote, validateRemoteUrl } from './network'
 import { idb } from '../storage/idb'
+import { createLxArtifact, inspectLxPlugin, lxLyrics, lxProviders } from './lx'
+import { lxMusicInfo, searchLxCatalog, resolveLxArtwork } from './lx-catalog'
+import { selectPlaybackQuality } from '../quality'
+import { secureStore } from '../native/secureStore'
+import { sha256Hex } from '../storage/idb'
+import { authState } from '../auth'
+import { refreshMusicFreeAdapter } from './musicfree'
+
+const LX_RPC_METHODS = new Set([
+  'http.request', 'operations.cancel', 'ui.toast',
+  'permissions.query', 'permissions.request', 'permissions.getGranted', 'permissions.requestGroup'
+])
+const MUSICFREE_RPC_METHODS = new Set([...LX_RPC_METHODS, 'config.get','config.set','storage.get','storage.set','storage.delete'])
+let profileSeedPromise: Promise<string> | undefined
 
 export interface PermissionDeclaration {
   key: string
@@ -91,7 +107,9 @@ export class PluginHost {
   private actionIds = new Set<string>()
   private controllers = new Map<string, Set<AbortController>>()
   private disposed = false
+  private lxReady = false
   private config: Record<string, any> = {}
+  private httpFailures = new Map<string,string>()
 
   constructor(state: PluginHostState) {
     this.pluginId = state.pluginId
@@ -137,9 +155,24 @@ export class PluginHost {
   }
 
   async ensureReady(): Promise<void> {
-    if (this.core) return
+    if (this.core || this.lxReady) return
     if (!this.code) throw new Error('插件文件为空')
-    const parsed = readPluginArtifact(this.code)
+    const lxManifest = this.manifest.format === 'lx' ? inspectLxPlugin(this.code) : null
+    if (lxManifest) {
+      this.manifest = lxManifest
+      this.sandbox = new IframePluginSandbox(
+        (method, data) => this.rpc(method, data),
+        (type, data) => this.handleSandboxEvent(type, data)
+      )
+      await this.sandbox.start(createLxArtifact(this.code, lxManifest))
+      if (!this.manifest.contributes.providers.length) {
+        throw new Error('洛雪音源没有声明可用的音乐平台')
+      }
+      this.lxReady = true
+      return
+    }
+    const executionCode = await refreshMusicFreeAdapter(this.code, this.manifest)
+    const parsed = readPluginArtifact(executionCode)
     if (parsed.header.manifest.manifestVersion !== 2) throw new Error('只支持澜音 v2 插件')
     this.artifact = parsed.artifact
     this.manifest = parsed.header.manifest
@@ -148,7 +181,7 @@ export class PluginHost {
       (method, data) => this.rpc(method, data),
       (type, data) => this.handleSandboxEvent(type, data)
     )
-    this.core = await PluginCore.load(this.code, {
+    this.core = await PluginCore.load(executionCode, {
       host: {
         activate: async (artifact: any, context: any) => {
           this.artifact = artifact
@@ -176,6 +209,30 @@ export class PluginHost {
 
   private handleSandboxEvent(type: string, data: any): void {
     if (this.disposed) return
+    if (this.manifest.id?.startsWith('musicfree.')) {
+      if (!['log','notify','register','unregister'].includes(type)) return
+      if ((type==='register'||type==='unregister') &&
+          !((data?.kind==='provider'&&this.manifest.contributes.providers.some((p:any)=>p.id===data.id)) ||
+            (data?.kind==='playlist-importer'&&this.manifest.contributes.playlistImporters?.some((p:any)=>p.id===data.id)))) return
+    }
+    if (this.manifest.format === 'lx' && !['lx-inited', 'log', 'notify'].includes(type)) return
+    if (type === 'lx-inited' && this.manifest.format === 'lx') {
+      if (this.lxReady) return
+      const providers = lxProviders(data?.sources)
+      this.manifest.contributes.providers = providers
+      this.manifest.contributes.playlistImporters = lxPlaylistImporters(providers)
+      for (const provider of providers) {
+        this.providerMethods.set(provider.id, new Set([
+          'tracks.search',
+          'tracks.resolve',
+          ...(provider.actions.includes('lyric') ? ['tracks.lyrics'] : []),
+          'tracks.artwork',
+          ...(LX_HOME_SOURCES.includes(provider.id) ? ['charts.list','charts.getTracks'] : []),
+          ...(LX_PLAYLIST_SOURCES.includes(provider.id) ? ['playlists.categories','playlists.list','playlists.get'] : [])
+        ]))
+      }
+      return
+    }
     if (type === 'log') {
       const level = data?.level ?? 'info'
       const prefix = `[插件 ${this.manifest?.name ?? this.pluginId}]`
@@ -207,7 +264,7 @@ export class PluginHost {
       return
     }
     if (type === 'state' || type === 'open-view' || type === 'close-view') {
-      this.state.hooks.onNavigate?.({ type, ...data })
+      this.state.hooks.onNavigate?.({ ...data, type, pluginId: this.pluginId })
       return
     }
   }
@@ -288,6 +345,10 @@ export class PluginHost {
 
   private async rpc(method: string, data: any = {}): Promise<any> {
     if (this.disposed) throw new Error('插件已停止')
+    if (this.manifest.id?.startsWith('musicfree.') && !MUSICFREE_RPC_METHODS.has(method)) throw new Error('MusicFree 插件无权调用宿主接口: '+method)
+    if (this.manifest.format === 'lx' && !LX_RPC_METHODS.has(method)) {
+      throw new Error('洛雪音源无权调用宿主接口: ' + method)
+    }
 
     if (method === 'permissions.query') return { status: this.status(data.key) }
     if (method === 'permissions.request') return { status: await this.requestPermission(data.key) }
@@ -328,14 +389,23 @@ export class PluginHost {
       this.controllers.set(operationId, controllers)
       const timer = setTimeout(() => controller.abort(), 60_000)
       try {
-        return await requestRemote({
+        const response = await requestRemote({
           url: url.href,
           method: data.method,
           headers: data.headers,
           body: data.body,
-          timeoutMs: data.timeoutMs
+          timeoutMs: data.timeoutMs,
+          raw: data.raw === true,
+          responseType: data.responseType === 'arraybuffer' ? 'arraybuffer' : undefined,
+          signal: controller.signal
         })
-      } finally {
+        const body = response.body
+        const code = typeof body === 'object' && body ? Number(body.error_code || body.errno || 0) : 0
+        if (response.status >= 400 || code > 0) this.httpFailures.set(operationId, `HTTP ${response.status}${code ? ' / 接口错误 ' + code : ''}`)
+        if (this.httpFailures.size > 100) this.httpFailures.delete(this.httpFailures.keys().next().value!)
+        return response
+      } catch (error: any) { this.httpFailures.set(operationId,error.message || '请求失败');throw error }
+      finally {
         clearTimeout(timer)
         controllers.delete(controller)
         if (!controllers.size) this.controllers.delete(operationId)
@@ -346,15 +416,22 @@ export class PluginHost {
       return null
     }
     if (method === 'storage.get') {
+      if (this.manifest.contributes?.accountItems?.length) {
+        const key = await sha256Hex(String(data.key))
+        const value = await secureStore.get('plugin.account.' + this.pluginId, key)
+        return value === null ? null : JSON.parse(value)
+      }
       return (await idb.get('pluginStorage', `${this.pluginId}:${data.key}`)) ?? null
     }
     if (method === 'storage.set') {
       const serialized = JSON.stringify(data.value ?? null)
       if (serialized.length > 1024 * 1024) throw new Error('插件存储内容过大')
+      if (this.manifest.contributes?.accountItems?.length) { await secureStore.set('plugin.account.' + this.pluginId, await sha256Hex(String(data.key)), serialized); return null }
       await idb.set('pluginStorage', `${this.pluginId}:${data.key}`, data.value ?? null)
       return null
     }
     if (method === 'storage.delete') {
+      if (this.manifest.contributes?.accountItems?.length) { await secureStore.remove('plugin.account.' + this.pluginId, await sha256Hex(String(data.key))); return null }
       await idb.del('pluginStorage', `${this.pluginId}:${data.key}`)
       return null
     }
@@ -365,13 +442,20 @@ export class PluginHost {
         platform: 'android',
         locale: navigator.language || 'zh-CN',
         theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
-        hostApi: '1.0.0'
+        hostApi: '2.0.0'
       }
     }
     if (method === 'services.app.openExternal') {
       const url = validateRemoteUrl(String(data.args?.[0] ?? ''))
       window.open(url.href, '_blank', 'noopener')
       return null
+    }
+    if (method === 'services.account.openLogin') { this.state.hooks.onNavigate?.({ type: 'navigate', request: { page: 'account' }, pluginId: this.pluginId }); return null }
+    if (method === 'services.account.getSession' || method === 'services.account.getProfile') {
+      const allowed = this.declarations.some(p => p.name === 'account.profile' && this.status(p.key) === 'granted')
+      if (!allowed) throw new Error('音源未获澜音公开账号摘要权限')
+      const profile = authState.authenticated && authState.user ? { id: await this.profileIdentity(authState.user.sub), displayName: String(authState.user.nickname || authState.user.name || authState.user.username || '澜音用户').slice(0,200), identityScope: 'plugin' } : null
+      return method.endsWith('getSession') ? { loggedIn: authState.authenticated, profile } : profile
     }
     if (method.startsWith('services.player.') || method.startsWith('services.queue.')) {
       const name = method.slice(method.lastIndexOf('.') + 1)
@@ -415,6 +499,7 @@ export class PluginHost {
     }
     if (method.startsWith('services.capabilities.')) {
       const services = [
+        { service: 'account', methods: ['getSession', 'getProfile', 'openLogin'] },
         { service: 'app', methods: ['getInfo', 'openSettings', 'openExternal'] },
         { service: 'player', methods: ['getState', 'play', 'pause', 'next', 'previous', 'seek', 'setVolume', 'setMode'] },
         { service: 'queue', methods: ['get', 'append', 'replace', 'remove', 'reorder'] },
@@ -468,24 +553,107 @@ export class PluginHost {
     throw new Error('手机版暂不支持该插件接口: ' + method)
   }
 
-  async invokeProvider(providerId: string, method: string, args: any[] = []): Promise<any> {
+  async invokeProvider(providerId: string, method: string, args: any[] = [], signal?: AbortSignal): Promise<any> {
     await this.ensureReady()
+    if (this.lxReady) return this.invokeLxProvider(providerId, method, args, signal)
     if (!this.core) throw new Error('插件未启动')
     const controller = new AbortController()
+    const abort = () => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort()
     const timer = setTimeout(() => controller.abort(), 60_000)
+    const operationId = randomId()
     try {
-      return await this.core.invokeProvider(providerId, method, args, {
-        id: randomId(),
+      const result = await this.core.invokeProvider(providerId, method, args, {
+        id: operationId,
         deadlineAt: Date.now() + 60_000,
         signal: controller.signal
       })
+      if (Array.isArray(result?.items) && !result.items.length && this.httpFailures.has(operationId)) throw new Error('音源接口请求失败：' + this.httpFailures.get(operationId))
+      return result
     } finally {
-      clearTimeout(timer)
+      this.httpFailures.delete(operationId)
+      clearTimeout(timer); signal?.removeEventListener('abort', abort)
     }
+  }
+
+  private async invokeLxProvider(providerId: string, method: string, args: any[], signal?: AbortSignal): Promise<any> {
+    if (!this.providerMethods.get(providerId)?.has(method)) throw new Error('洛雪音源不支持该操作')
+    const provider = this.manifest.contributes.providers.find((item: any) => item.id === providerId)
+    if (method.startsWith('playlists.')) {
+      if (this.status('network') !== 'granted') throw new Error('插件未获得网络访问权限')
+      if (method === 'playlists.categories') return listLxPlaylistCategories(providerId, signal)
+      if (method === 'playlists.list') return listLxPlaylists(providerId, args[0], args[1], signal)
+      return this.limitLxQualities(provider, await getLxPlaylist(providerId, args[0], args[1], 100, signal))
+    }
+    if (method === 'charts.list' || method === 'charts.getTracks') { if(this.status('network')!=='granted')throw new Error('插件未获得网络访问权限');return method==='charts.list'?listLxCharts(providerId):getLxChartTracks(providerId,args[0],args[1]) }
+    if (method === 'tracks.search') {
+      if (this.status('network') !== 'granted') throw new Error('插件未获得网络访问权限')
+      const query = args[0] ?? {}
+      const result = await searchLxCatalog(providerId, String(query.query ?? ''), Number(query.cursor) || 1, query.limit)
+      for (const item of result.items) {
+        item.metadata.qualities = item.metadata.qualities.filter(
+          (quality: string) => provider.qualities.includes(quality)
+        )
+      }
+      return result
+    }
+    if (method === 'tracks.artwork') {
+      if (this.status('network') !== 'granted') throw new Error('插件未获得网络访问权限')
+      const url = await resolveLxArtwork(providerId, args[0], Boolean(args[1]?.ignoreSupplied))
+      return { url }
+    }
+    const actions: Record<string, string> = {
+      'tracks.resolve': 'musicUrl', 'tracks.lyrics': 'lyric', 'tracks.artwork': 'pic'
+    }
+    const musicInfo = lxMusicInfo(args[0], providerId)
+    const trackQualities = musicInfo.types.map((item: any) => item?.type).filter(
+      (quality: any) => typeof quality === 'string' && quality
+    )
+    const available = trackQualities.length
+      ? provider.qualities.filter((quality: string) => trackQualities.includes(quality))
+      : provider.qualities
+    if (method === 'tracks.resolve' && !available.length) {
+      throw new Error('歌曲与当前洛雪音源没有共同支持的音质，请切换音源')
+    }
+    const controller = new AbortController()
+    const abort = () => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort()
+    const timer = setTimeout(() => controller.abort(), 60_000)
+    let result: any
+    try {
+      result = await this.sandbox!.invoke('action', 'lx-request', '', [{
+        source: providerId,
+        action: actions[method],
+        info: {
+          musicInfo,
+          type: selectPlaybackQuality(provider.qualities, available, args[1] ?? '')
+        }
+      }], controller.signal)
+    } finally {
+      clearTimeout(timer); signal?.removeEventListener('abort', abort)
+    }
+    if (method === 'tracks.lyrics') return lxLyrics(result)
+    const url = typeof result === 'string' ? result : result?.url
+    if (!url) throw new Error(result?.error?.message || result?.error || '洛雪音源没有返回有效地址')
+    validateRemoteUrl(url)
+    return { ok: true, url, requestHeaders: result?.headers ?? result?.requestHeaders }
+  }
+
+  private limitLxQualities(provider: any, result: any): any {
+    for (const item of result.items || []) if (item.metadata?.qualities) item.metadata.qualities = item.metadata.qualities.filter((q: string) => provider.qualities.includes(q))
+    return result
   }
 
   getManifest(): any {
     return this.manifest
+  }
+
+  private async profileIdentity(subject: string): Promise<string> {
+    profileSeedPromise ??= (async () => { let seed = await secureStore.get('host.profile.identity', 'seed'); if (!seed) { seed = [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2,'0')).join(''); await secureStore.set('host.profile.identity','seed',seed) }; return seed })().catch(error => { profileSeedPromise = undefined; throw error })
+    const seed = await profileSeedPromise
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(seed), {name:'HMAC',hash:'SHA-256'}, false, ['sign'])
+    const digest = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(this.pluginId + ':' + subject))
+    return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('')
   }
 
   getProviderMethods(): Record<string, string[]> {
@@ -531,14 +699,29 @@ export class PluginHost {
     return icons
   }
 
-  async invokeAction(actionId: string, input: any = {}): Promise<any> {
+  async invokeAction(actionId: string, input: any = {}, signal?: AbortSignal): Promise<any> {
     await this.ensureReady()
     if (!this.core) throw new Error('插件未启动')
-    return this.core.invokeAction(actionId, input, {
+    if (!this.actionIds.has(actionId)) throw new Error('音源没有注册该账号动作')
+    const controller = new AbortController()
+    const abort = () => controller.abort(signal?.reason)
+    if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true })
+    const timer = setTimeout(() => controller.abort(), 60000)
+    try { return await this.core.invokeAction(actionId, input, {
       id: randomId(),
       deadlineAt: Date.now() + 60_000,
-      signal: new AbortController().signal
-    })
+      signal: controller.signal
+    }) } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
+  }
+
+  getAccountSurface(accountId: string): any {
+    const item = this.manifest.contributes?.accountItems?.find((a: any) => a.id === accountId)
+    const surface = this.manifest.modules?.surfaces?.find((s: any) => s.id === item?.view)
+    if (!item || !surface) throw new Error('该音源未声明平台登录界面')
+    if (!['web', 'native'].includes(surface.kind)) throw new Error('该音源登录界面的 Schema 凭据流程尚待适配')
+    return { pluginId: this.pluginId, accountId, title: item.title, surface: JSON.parse(JSON.stringify(surface)),
+      manifest: JSON.parse(JSON.stringify({ ...this.manifest, config: {} })), code: surface.kind === 'web' ? this.artifact?.modules?.[surface.entry] : undefined,
+      resources: this.artifact?.resources || {} }
   }
 
   async importPlaylist(
@@ -548,10 +731,18 @@ export class PluginHost {
     limit = 100
   ): Promise<any> {
     await this.ensureReady()
-    if (!this.core) throw new Error('插件未启动')
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 120_000)
     try {
+      if (this.lxReady) {
+        const importer = this.manifest.contributes.playlistImporters?.find((i: any) => i.id === importerId)
+        const provider = this.manifest.contributes.providers?.find((p: any) => p.id === importer?.providerId)
+        if (!provider) throw new Error('该 LX 平台未提供歌单导入能力')
+        if (this.status('network') !== 'granted') throw new Error('插件未获得网络访问权限')
+        const id = parseLxPlaylistInput(provider.id, value)
+        return this.limitLxQualities(provider, await getLxPlaylist(provider.id, {id}, cursor, limit, controller.signal))
+      }
+      if (!this.core) throw new Error('插件未启动')
       return await this.core.importPlaylist(importerId, value, cursor, limit, {
         id: randomId(),
         deadlineAt: Date.now() + 120_000,
@@ -572,5 +763,6 @@ export class PluginHost {
     await this.core?.dispose().catch(() => undefined)
     this.sandbox?.dispose()
     this.core = undefined
+    this.lxReady = false
   }
 }

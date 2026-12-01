@@ -1,9 +1,11 @@
 import { reactive } from 'vue'
 import { Capacitor } from '@capacitor/core'
+import { Directory, Filesystem } from '@capacitor/filesystem'
 import { resolveTrackSource } from './playback/source'
 import { settingsState } from './settings'
 import { qualityLabel } from './quality'
 import { linesToLrc } from './lyrics/local'
+import { musicFoldersState, pickMusicFolder, refreshMusicFolders, resetDownloadFolder as resetNativeDownloadFolder } from './local/folders'
 import type { Track } from './track'
 import type { LyricLine } from './playback/player'
 import { Downloader, type DownloadProgressEvent } from './native/plugins'
@@ -19,18 +21,13 @@ export interface DownloadTask {
   received: number
   total: number
   fileName: string
-  /** Absolute path in the app-private folder (empty for SAF downloads). */
   path: string
-  /** SAF document URI when the file lives in a user-picked folder. */
-  uri: string
-  /** SAF tree URI used for the download; empty for the app-private folder. */
-  treeUri: string
-  /** Sidecar file names saved next to the audio file. */
-  lyricsFile: string
-  coverFile: string
-  size: number
-  /** True once the cover/lyrics were embedded into the audio file. */
+  location?: string
+  /** Sidecar `.lrc` written next to the song, empty when there is none. */
+  lyricsFile?: string
+  /** True once the cover/lyrics were embedded into the audio file itself. */
   tagged?: boolean
+  size: number
   error: string
   createdAt: number
   blobUrl?: string
@@ -63,7 +60,7 @@ function findTask(id: string): DownloadTask | undefined {
 
 function taskFor(track: Track): DownloadTask | undefined {
   return downloadState.tasks.find(
-    (task) => task.track.id === track.id && task.track.providerId === track.providerId
+    (task) => task.track.id === track.id && task.track.providerId === track.providerId && task.track.pluginId === track.pluginId
   )
 }
 
@@ -90,67 +87,45 @@ export function localUrlFor(track: Track): string {
   return Capacitor.convertFileSrc(task.path)
 }
 
-/** Folder shown in settings and the downloads page. */
+/* ------------------------------------------------------ download folder (SAF) */
+
+/** Folder shown on the settings row; mirrors the native MusicFolders state. */
 export function downloadFolderLabel(): string {
-  if (!settingsState.downloadDirectoryUri) return '应用专属目录'
-  return settingsState.downloadDirectoryLabel || '已选目录'
+  return musicFoldersState.download?.label || '内部存储 / Music / CeruMusic'
 }
 
-/** Opens the system folder picker; `uri` is empty when the user cancels. */
-export async function chooseDownloadFolder(): Promise<{ uri: string; label: string }> {
-  if (!Capacitor.isNativePlatform()) return { uri: '', label: '' }
-  const result = await Downloader.chooseDirectory()
-  return { uri: result.uri, label: result.label }
-}
-
-/** Forgets the custom folder; files already downloaded stay where they are. */
-export async function resetDownloadFolder(): Promise<void> {
-  if (!Capacitor.isNativePlatform()) return
-  await Downloader.clearDirectory()
+/** True when the song is saved in a folder the user picked instead of the default. */
+export function hasCustomDownloadFolder(): boolean {
+  return !musicFoldersState.download?.isDefault && !!musicFoldersState.download?.uri
 }
 
 /**
- * Playable URL for a downloaded track. SAF documents cannot be loaded by the
- * audio element directly, so they are proxied through the native loopback
- * server; app-private files keep using the cheap convertFileSrc path.
+ * Opens the system folder picker. The folder is stored natively by
+ * MusicFoldersPlugin so downloads and the local library agree on one location.
  */
-export async function localPlaybackUrl(track: Track): Promise<string> {
-  const task = completedTaskFor(track)
-  if (!task) return ''
-  if (task.blobUrl) return task.blobUrl
-  if (task.treeUri && task.fileName && Capacitor.isNativePlatform()) {
-    try {
-      const { url } = await Downloader.localUrl({ fileName: task.fileName, treeUri: task.treeUri })
-      return url
-    } catch {
-      return ''
-    }
-  }
-  return localUrlFor(track)
+export async function chooseDownloadFolder(): Promise<{ changed: boolean; cancelled: boolean; error: string }> {
+  if (!Capacitor.isNativePlatform()) return { changed: false, cancelled: true, error: '' }
+  await refreshMusicFolders()
+  const changed = await pickMusicFolder('download')
+  const error = musicFoldersState.error || ''
+  return { changed, cancelled: !changed && !error, error }
 }
 
-/** Text of the `.lrc` saved next to the download, empty when there is none. */
-export async function localLyricsText(track: Track): Promise<string> {
-  const task = completedTaskFor(track)
-  if (!task?.lyricsFile || !Capacitor.isNativePlatform()) return ''
-  try {
-    const { text } = await Downloader.readText({
-      fileName: task.lyricsFile,
-      treeUri: task.treeUri || ''
-    })
-    return text
-  } catch {
-    return ''
-  }
+/** Returns to the shared default folder; already downloaded songs stay put. */
+export async function resetDownloadFolder(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return
+  await resetNativeDownloadFolder()
 }
+
+/* ------------------------------------------------- lyrics / cover embedding */
 
 type LyricFetcher = (track: Track) => Promise<LyricLine[]>
 
 let lyricFetcher: LyricFetcher | null = null
 
 /**
- * main.ts injects the player's lyric fetcher here; downloads never imports the
- * player module so the two stay free of an import cycle.
+ * main.ts injects the player's lyric fetcher here; downloads must not import the
+ * player module because the player imports `localUrlFor` from this file.
  */
 export function registerSidecarSources(sources: { lyrics?: LyricFetcher }): void {
   lyricFetcher = sources.lyrics ?? null
@@ -165,62 +140,48 @@ function coverUrlFor(track: Track): string {
   return /^https?:\/\//i.test(url) ? url : ''
 }
 
-/** Writes the matching .lrc / cover files next to a finished download. */
+/**
+ * Players such as Salt Player ignore sidecar images, so the cover and lyrics are
+ * also written into the audio file's own metadata. Every step is best-effort:
+ * the song and its folder entry stay valid even when tagging fails.
+ */
 async function writeSidecars(task: DownloadTask): Promise<void> {
-  if (!task.fileName || !Capacitor.isNativePlatform()) return
-  const base = sidecarBase(task.fileName)
-  const treeUri = task.treeUri || ''
+  if (!task.fileName || !task.path || !Capacitor.isNativePlatform()) return
   let lyricsText = ''
   if (settingsState.downloadLyrics && lyricFetcher) {
     try {
       const lines = await lyricFetcher(task.track)
       if (lines.length) {
-        const text = linesToLrc(lines, {
+        lyricsText = linesToLrc(lines, {
           title: task.track.title,
           artist: task.track.artist,
           album: task.track.album
         })
-        lyricsText = text
-        const written = await Downloader.writeText({ fileName: `${base}.lrc`, text, treeUri })
-        task.lyricsFile = written.fileName
-        persist()
       }
     } catch {}
   }
-  if (settingsState.downloadCover) {
-    const url = coverUrlFor(task.track)
-    if (url) {
-      try {
-        const result = await Downloader.download({
-          id: `${task.id}-cover`,
-          url,
-          fileName: `${base}.jpg`,
-          treeUri,
-          overwrite: true
-        })
-        task.coverFile = result.fileName
-        persist()
-      } catch {}
-    }
+  if (lyricsText) {
+    try {
+      const written = await Downloader.writeSidecar({
+        path: task.path,
+        fileName: `${sidecarBase(task.fileName)}.lrc`,
+        text: lyricsText
+      })
+      task.lyricsFile = written.fileName
+      persist()
+    } catch {}
   }
-  await embedTags(task, lyricsText)
-}
-
-/**
- * Players such as Salt Player ignore sidecar images, so the cover and lyrics are
- * also written into the audio file itself. Failures are ignored: the downloaded
- * song and the sidecar files are still usable.
- */
-async function embedTags(task: DownloadTask, lyrics: string): Promise<void> {
+  const coverUrl = settingsState.downloadCover ? coverUrlFor(task.track) : ''
+  if (!lyricsText && !coverUrl) return
   try {
     const result = await Downloader.embedTags({
+      path: task.path,
       fileName: task.fileName,
-      treeUri: task.treeUri || '',
-      coverName: settingsState.downloadCover ? task.coverFile : '',
+      coverUrl,
       title: task.track.title ?? '',
       artist: task.track.artist ?? '',
       album: task.track.album ?? '',
-      lyrics
+      lyrics: lyricsText
     })
     task.tagged = Boolean(result?.tagged)
     persist()
@@ -292,10 +253,8 @@ export async function initDownloads(): Promise<void> {
       if (Array.isArray(saved)) {
         downloadState.tasks = saved.map((task: DownloadTask) => ({
           ...task,
-          uri: task.uri ?? '',
-          treeUri: task.treeUri ?? '',
           lyricsFile: task.lyricsFile ?? '',
-          coverFile: task.coverFile ?? '',
+          tagged: Boolean(task.tagged),
           progress: task.status === 'completed' ? 1 : 0,
           received: task.received ?? 0,
           total: task.total ?? 0
@@ -331,16 +290,15 @@ async function verifyFiles(): Promise<void> {
   for (const task of downloadState.tasks) {
     if (task.status !== 'completed' || !task.fileName) continue
     try {
-      const probe = await Downloader.exists({
-        fileName: task.fileName,
-        treeUri: task.treeUri || ''
-      })
-      if (!probe.exists) throw new Error('missing')
+      const absolutePath = task.path?.startsWith('file:')
+        ? decodeURIComponent(new URL(task.path).pathname) : task.path
+      if (task.path?.startsWith('content://')) await Downloader.stat({ path: task.path })
+      else await Filesystem.stat(absolutePath
+        ? { path: absolutePath }
+        : { path: 'Music/' + task.fileName, directory: Directory.External })
     } catch {
       task.status = 'failed'
-      task.error = '文件已被删除'
-      task.path = ''
-      task.uri = ''
+      task.error = '文件无法读取，可能已移动、删除或文件夹授权被撤回'
       task.progress = 0
     }
   }
@@ -396,26 +354,27 @@ async function runTask(task: DownloadTask): Promise<void> {
       task.total = blob.size
       return
     }
-    const treeUri = settingsState.downloadDirectoryUri || ''
     const fileName = buildFileName(task.track, source.url, task.quality)
     task.fileName = fileName
     const result = await Downloader.download({
       id: task.id,
       url: source.url,
       fileName,
-      headers: source.headers,
-      treeUri
+      headers: source.headers
     })
     task.fileName = result.fileName
     task.path = result.path
-    task.uri = result.uri ?? ''
-    task.treeUri = treeUri
+    task.location = result.location
     task.size = result.size
     task.received = result.size
     task.total = result.size
     task.progress = 1
     task.status = 'completed'
-    void writeSidecars(task)
+    persist()
+    // Sidecars and embedded tags are best-effort: the song is already saved.
+    try {
+      await writeSidecars(task)
+    } catch {}
   } catch (error: any) {
     if ((task.status as DownloadStatus) === 'cancelled') return
     task.status = 'failed'
@@ -455,10 +414,6 @@ export function downloadTrack(
     total: 0,
     fileName: '',
     path: '',
-    uri: '',
-    treeUri: '',
-    lyricsFile: '',
-    coverFile: '',
     size: 0,
     error: '',
     createdAt: Date.now()
@@ -512,18 +467,34 @@ export function retryTask(id: string): void {
 }
 
 export async function removeTask(id: string, deleteFile = true): Promise<void> {
-  const index = downloadState.tasks.findIndex((task) => task.id === id)
-  if (index < 0) return
-  const [task] = downloadState.tasks.splice(index, 1)
-  if (task.blobUrl) URL.revokeObjectURL(task.blobUrl)
-  if (deleteFile && Capacitor.isNativePlatform()) {
-    for (const name of [task.fileName, task.lyricsFile, task.coverFile]) {
-      if (!name) continue
+  const task = findTask(id)
+  if (!task) return
+  if (task.status === 'queued' || task.status === 'downloading') await cancelTask(id)
+  if (deleteFile && task.fileName && Capacitor.isNativePlatform()) {
+    if (task.lyricsFile) {
       try {
-        await Downloader.delete({ fileName: name, treeUri: task.treeUri || '' })
+        await Downloader.deleteSidecar({ path: task.path, fileName: task.lyricsFile })
       } catch {}
     }
+    await Downloader.delete({ fileName: task.fileName, path: task.path })
   }
+  const index = downloadState.tasks.findIndex(item => item.id === id)
+  if (index >= 0) downloadState.tasks.splice(index, 1)
+  if (task.blobUrl) URL.revokeObjectURL(task.blobUrl)
+  persist()
+}
+
+export function isLegacyDownload(task: DownloadTask): boolean {
+  return task.status === 'completed' && !!task.path && !task.path.startsWith('content://') && !task.blobUrl
+}
+export function downloadLocation(task: DownloadTask): string {
+  return task.location ? task.location + (task.fileName ? ' / '+task.fileName : '') : (isLegacyDownload(task) ? '旧版应用专属目录（可导出到共享文件夹）' : task.path || '位置未记录')
+}
+export async function exportLegacyDownload(task: DownloadTask): Promise<void> {
+  if (!isLegacyDownload(task)) return
+  const result = await Downloader.exportLegacy({ path: task.path, fileName: task.fileName })
+  // Keep the old physical copy; only point this download record to the verified export.
+  task.path = result.path; task.fileName = result.fileName; task.location = result.location; task.size = result.size
   persist()
 }
 

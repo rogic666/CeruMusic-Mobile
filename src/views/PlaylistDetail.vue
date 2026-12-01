@@ -1,18 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
 import SongRow from '@/components/SongRow.vue'
-import { deletePlaylist, getPlaylist, renamePlaylist, updatePlaylistTracks } from '@/core/library'
+import TrackListNavigation from '@/components/TrackListNavigation.vue'
+import { deletePlaylist, getPlaylist, renamePlaylist, updatePlaylistFields, updatePlaylistTracks } from '@/core/library'
 import { addToQueue, playTracks, setMode } from '@/core/playback/player'
+import { trackKey } from '@/core/trackGrouping'
+import { matchesTrackQuery, orderedTracks, useTrackNavigation } from '@/core/ui/trackNavigation'
 import { downloadTracks } from '@/core/downloads'
 import { notify } from '@/core/plugin/manager'
 import { confirmAction } from '@/core/confirm'
+import { openSearch } from '@/core/searchEntry'
+import { useListWindow } from '@/core/ui/listWindow'
 
 const route = useRoute()
 const router = useRouter()
 const playlist = computed(() => getPlaylist(String(route.params.id)))
+const playlistTracks = computed(() => playlist.value?.tracks ?? [])
+const keyword = ref('')
+const searchOpen = ref(false)
+const sortMode = ref<'saved' | 'name' | 'artist'>('saved')
+const searchFiltered = computed(() => playlistTracks.value.filter(track => matchesTrackQuery(track,keyword.value)))
+const displayTracks = computed(() => orderedTracks(searchFiltered.value,sortMode.value))
+const scrollEl = ref<HTMLElement | null>(null)
+const { items: visibleTracks, hasMore, remaining, showMore } = useListWindow(displayTracks)
 const showRename = ref(false)
+const descriptionValue = ref('')
 const renameValue = ref('')
 const selectionMode = ref(false)
 const selectedIndexes = ref<Set<number>>(new Set())
@@ -30,7 +44,7 @@ const allSelected = computed(
 
 /* —— 纯 UI 派生：头图取第一张有封面的歌、总时长、状态行 —— */
 const coverArt = computed(
-  () => playlist.value?.tracks.find((track) => Boolean(track.artwork))?.artwork ?? ''
+  () => playlist.value?.cover || playlist.value?.tracks.find((track) => Boolean(track.artwork))?.artwork || ''
 )
 
 const totalMs = computed(() =>
@@ -49,6 +63,7 @@ const statsLine = computed(() => {
 function openRename(): void {
   if (!playlist.value) return
   renameValue.value = playlist.value.name
+  descriptionValue.value = playlist.value.description || ''
   showRename.value = true
 }
 
@@ -57,23 +72,24 @@ function saveRename(): void {
   const name = renameValue.value.trim()
   if (!name) return
   renamePlaylist(playlist.value.id, name)
+  updatePlaylistFields(playlist.value.id,{description:descriptionValue.value.trim().slice(0,2000)})
   showRename.value = false
-  notify('歌单已重命名')
+  notify('歌单信息已保存')
 }
 
 function play(index: number): void {
-  const tracks = playlist.value?.tracks ?? []
+  const tracks = displayTracks.value
   if (tracks.length) void playTracks(tracks, index)
 }
 
 function playAll(): void {
-  const tracks = playlist.value?.tracks ?? []
+  const tracks = displayTracks.value
   if (tracks.length) void playTracks(tracks, 0)
 }
 
 /** 随机：把播放模式切到 shuffle，再从一个随机位次起播。 */
 function playShuffle(): void {
-  const tracks = playlist.value?.tracks ?? []
+  const tracks = displayTracks.value
   if (!tracks.length) return
   setMode('shuffle')
   void playTracks(tracks, Math.floor(Math.random() * tracks.length))
@@ -89,12 +105,12 @@ async function remove(): Promise<void> {
   })
   if (ok) {
     deletePlaylist(playlist.value.id)
-    router.replace('/library')
+    router.replace('/playlists')
   }
 }
 
 function downloadAll(): void {
-  const tracks = playlist.value?.tracks ?? []
+  const tracks = displayTracks.value
   const started = downloadTracks(tracks)
   notify(started ? `已加入下载队列：${started} 首` : '这个歌单里的歌曲都已下载')
 }
@@ -160,6 +176,17 @@ async function batchRemove(): Promise<void> {
   exitSelection()
 }
 
+const navigation = useTrackNavigation({
+  scrollTarget:scrollEl, tracks:()=>playlistTracks.value, visibleTracks:()=>displayTracks.value,
+  ensureVisible:async index=>{while(visibleTracks.value.length<=index && hasMore.value){showMore();await nextTick()}},
+  beforeLocate:()=>{keyword.value='';searchOpen.value=true}, label:()=>playlist.value?.name || '这个歌单',
+  disabled:()=>selectionMode.value
+})
+function openPlaylistSearch(): void { searchOpen.value=true; nextTick(()=>scrollEl.value?.querySelector<HTMLInputElement>('.track-search input')?.focus()) }
+function originalIndex(track: typeof playlistTracks.value[number]): number { return playlistTracks.value.indexOf(track) }
+watch([keyword,sortMode,()=>playlist.value?.id],()=>navigation.clearHighlight())
+onBeforeUnmount(()=>navigation.clearHighlight())
+
 onMounted(() => {
   // The routed view can reuse the previous page's scroll container.
   requestAnimationFrame(() => {
@@ -169,119 +196,57 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="screen">
-    <div class="scroll playlist-page" :class="{ 'selection-active': selectionMode }">
-      <div class="appbar">
-        <button class="iconbtn glass on-art" aria-label="返回" @click="router.back()">
-          <Icon name="back" :size="20" />
-        </button>
-        <button
-          v-if="playlist"
-          class="iconbtn glass on-art more-btn"
-          aria-label="更多操作"
-          @click="menuOpen = true"
-        >
-          <Icon name="more" :size="19" />
-        </button>
+  <div class="screen detail-screen">
+    <div ref="scrollEl" class="scroll playlist-page" :class="{ 'selection-active': selectionMode }" @scroll="navigation.onScroll">
+      <div class="detail-header">
+        <div class="appbar" @dblclick.self="navigation.toTop">
+          <button class="iconbtn quiet" aria-label="返回" @click="router.back()"><Icon name="back" :size="22" /></button>
+          <button class="ttl title-top" aria-label="回到歌单顶部" @dblclick="navigation.toTop">歌单</button>
+          <button v-if="playlist" class="iconbtn quiet" aria-label="更多操作" @click="menuOpen = true"><Icon name="more" :size="23" /></button>
+          <button v-if="playlist?.tracks.length" class="iconbtn quiet" :aria-label="selectionMode ? '歌单搜索' : '搜索歌单内歌曲'" @click="openPlaylistSearch"><Icon name="search" :size="21" /></button><span v-else class="header-spacer" />
+        </div>
+        <template v-if="playlist">
+          <section class="hero">
+            <div class="hero-cover">
+              <img :src="coverArt || '/default-cover.png'" alt="" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
+            </div>
+            <div class="hero-copy">
+              <h1 class="hero-title">{{ playlist.name }}</h1>
+              <p class="hero-source">{{ playlist.cloudId ? '云端导入 · 本地副本' : '本地歌单' }}</p>
+              <p class="hero-stats">{{ playlist.tracks.length }} 首 · {{ statsLine }}</p>
+            </div>
+          </section>
+          <p v-if="playlist.description" class="playlist-description">{{ playlist.description }}</p>
+          <div class="detail-tools">
+            <button @click="openRename"><Icon name="edit" :size="20" /> 重命名</button>
+            <button :disabled="!playlist.tracks.length" @click="downloadAll"><Icon name="download" :size="20" /> 下载全部</button>
+            <button @click="menuOpen = true"><Icon name="more" :size="22" /> 更多</button>
+          </div>
+        </template>
       </div>
 
       <template v-if="playlist">
-        <section class="hero">
-          <div
-            class="hero-art"
-            :class="{ flat: !coverArt }"
-            :style="coverArt ? { backgroundImage: `url('${coverArt}')` } : undefined"
-          />
-          <div class="imgscrim hero-veil" />
-          <div class="hero-body">
-            <div class="cover hero-cover">
-              <img v-if="coverArt" :src="coverArt" alt="" />
-              <Icon v-else name="music" :size="38" />
-              <span v-if="playlist.cloudId" class="badge gold hero-badge">
-                <Icon name="cloud" :size="11" /> 云端
-              </span>
-            </div>
-            <h1 class="hero-title clamp-2">{{ playlist.name }}</h1>
-            <p class="hero-by">
-              <span class="byline">{{ playlist.cloudId ? '来自云端' : '保存在本机' }}</span>
-              <span class="bysep" />
-              <span>{{ playlist.tracks.length }} 首歌</span>
-              <span class="bysep" />
-              <span>{{ statsLine }}</span>
-            </p>
-          </div>
-        </section>
-
-        <div class="pad actions">
-          <button class="btn btn-primary play" :disabled="!playlist.tracks.length" @click="playAll">
-            <Icon name="play" :size="15" /> 播放全部
-          </button>
-          <button
-            class="iconbtn soft"
-            aria-label="随机播放"
-            :disabled="!playlist.tracks.length"
-            @click="playShuffle"
-          >
-            <Icon name="shuffle" :size="18" />
-          </button>
-          <button
-            class="iconbtn soft"
-            :aria-label="selectionMode ? '退出多选' : '多选'"
-            :disabled="!playlist.tracks.length"
-            @click="selectionMode ? exitSelection() : enterSelection()"
-          >
-            <Icon :name="selectionMode ? 'close' : 'select'" :size="18" />
+        <div class="list-sticky-tools"><div class="pad actions">
+          <button class="play" :disabled="!playlist.tracks.length" @click="playAll"><span class="play-icon"><Icon name="play" :size="18" /></span><strong>播放全部</strong><small>({{ playlist.tracks.length }})</small></button>
+          <button class="iconbtn quiet" :aria-label="sortMode==='saved'?'当前顺序；点击切换排序':sortMode==='name'?'按歌名排序；点击切换排序':'按歌手排序；点击切换排序'" :disabled="!playlist.tracks.length || selectionMode" @click="sortMode=sortMode==='saved'?'name':sortMode==='name'?'artist':'saved'"><Icon name="sort" :size="20" /></button><button class="iconbtn quiet" aria-label="随机播放" :disabled="!playlist.tracks.length" @click="playShuffle"><Icon name="shuffle" :size="21" /></button>
+          <button class="iconbtn quiet" :aria-label="selectionMode ? '退出多选' : '多选'" :disabled="!playlist.tracks.length" @click="selectionMode ? exitSelection() : enterSelection()"><Icon :name="selectionMode ? 'close' : 'select'" :size="21" /></button>
+        </div>
+        <label v-show="searchOpen && !selectionMode" class="track-search" role="search"><Icon name="search" :size="17" /><input v-model="keyword" type="search" aria-label="搜索歌单内歌曲" placeholder="搜索歌名、歌手或专辑" /><button v-if="keyword" type="button" aria-label="清空歌单搜索" @click="keyword=''"><Icon name="close" :size="15" /></button></label>
+        <p v-show="keyword && !selectionMode" class="search-count" aria-live="polite">找到 {{ displayTracks.length }} 首<template v-if="!displayTracks.length"> · 原歌单没有改变</template></p>
+        </div><div v-if="selectionMode" class="selection-head"><span>已选择 {{ selectedTracks.length }} 首</span><button @click="toggleSelectAll()">{{ allSelected ? '取消全选' : '全选' }}</button></div>
+        <div v-if="displayTracks.length" class="pad rows">
+          <SongRow v-for="(track, index) in visibleTracks" :key="`${track.providerId}:${track.id}:${index}`" :track="track" :index="index" :queue="displayTracks" :playlist-id="playlist.id" :selectable="selectionMode" :selected="selectedIndexes.has(originalIndex(track))" :show-index="!keyword.trim() && sortMode==='saved'" :query="keyword" :data-track-key="trackKey(track)" :aria-current="navigation.locatedKey.value===trackKey(track) ? 'true' : undefined" :class="{'located-track':navigation.locatedKey.value===trackKey(track)}" @play="play(index)" @toggle-select="toggleSelect(originalIndex(track))" />
+          <button v-if="hasMore" class="btn btn-ghost btn-block list-more" @click="showMore">
+            显示更多（剩余 {{ remaining }} 首）
           </button>
         </div>
-
-        <div class="group-title tracks-head">
-          <span class="cn">曲目</span>
-          <span class="cnt">{{ playlist.tracks.length }} 首</span>
-          <span class="en">Tracks</span>
-          <button
-            v-if="selectionMode"
-            class="act"
-            @click="toggleSelectAll()"
-          >
-            {{ allSelected ? '取消全选' : '全选' }}
-          </button>
-        </div>
-
-        <div v-if="playlist.tracks.length" class="pad mt4 rows">
-          <SongRow
-            v-for="(track, index) in playlist.tracks"
-            :key="`${track.providerId}:${track.id}:${index}`"
-            :track="track"
-            :index="index"
-            :queue="playlist.tracks"
-            :playlist-id="playlist.id"
-            :selectable="selectionMode"
-            :selected="selectedIndexes.has(index)"
-            show-index
-            @play="play(index)"
-            @toggle-select="toggleSelect(index)"
-          />
-        </div>
-
-        <div v-else class="empty">
-          <div class="glyph"><Icon name="library" :size="34" /></div>
-          <h3>歌单还是空的</h3>
-          <p>在歌曲右侧的菜单里把歌加入歌单；先收藏几首也行。</p>
-          <button class="btn btn-ghost btn-sm mt8" @click="router.push('/search')">
-            <Icon name="search" :size="15" /> 去搜索音乐
-          </button>
-        </div>
+        <div v-else-if="playlist.tracks.length" class="empty"><div class="glyph"><Icon name="search" :size="30" /></div><h3>这个歌单里没有匹配的歌曲</h3><p>换个歌名、歌手或专辑关键词，原歌曲仍然保留。</p><button class="btn btn-ghost btn-sm" @click="keyword=''">清空搜索</button></div>
+        <div v-else class="empty"><div class="glyph"><Icon name="library" :size="34" /></div><h3>歌单还是空的</h3><p>在歌曲更多菜单中，将喜欢的歌曲加入这个歌单。</p><button class="btn btn-ghost btn-sm" @click="openSearch(router)"><Icon name="search" :size="16" /> 去搜索音乐</button></div>
       </template>
-
-      <div v-else class="empty">
-        <div class="glyph"><Icon name="folder" :size="34" /></div>
-        <h3>歌单不存在</h3>
-        <p>它可能已经被删除了。</p>
-        <button class="btn btn-ghost btn-sm mt8" @click="router.replace('/library')">
-          返回我的
-        </button>
-      </div>
+      <div v-else class="empty"><div class="glyph"><Icon name="folder" :size="34" /></div><h3>歌单不存在</h3><p>它可能已经被删除了。</p><button class="btn btn-ghost btn-sm" @click="router.replace('/playlists')">返回歌单</button></div>
     </div>
+
+    <TrackListNavigation :visible="navigation.scrolled.value" :can-locate="navigation.playingHere.value" :disabled="selectionMode" @locate="navigation.toPlaying" @top="navigation.toTop" />
 
     <div v-if="selectionMode" class="selbar">
       <button class="selcancel" @click="exitSelection">取消</button>
@@ -305,285 +270,69 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="menuOpen && playlist" class="sheet-mask" @click.self="menuOpen = false">
-      <div class="sheet">
-        <div class="grab" />
-        <div class="sh-head">
-          <span class="sh-title">{{ playlist.name }}</span>
-        </div>
-        <button class="sh-item" @click="menuOpen = false; openRename()">
-          <Icon name="edit" :size="20" /> 重命名歌单
-        </button>
-        <button class="sh-item" @click="menuOpen = false; downloadAll()">
-          <Icon name="download" :size="20" /> 下载全部
-        </button>
-        <button class="sh-item danger" @click="menuOpen = false; remove()">
-          <Icon name="trash" :size="20" /> 删除歌单
-        </button>
-      </div>
-    </div>
-
-    <div v-if="showRename" class="sheet-mask" @click.self="showRename = false">
-      <div class="sheet">
-        <div class="grab" />
-        <div class="sh-head">
-          <span class="sh-title">重命名歌单</span>
-        </div>
-        <div class="pad mt8">
-          <p class="meta">修改后会立即保存到本地。</p>
-          <input
-            v-model="renameValue"
-            class="nanofield mt12"
-            maxlength="40"
-            placeholder="歌单名称"
-            @keyup.enter="saveRename"
-          />
-        </div>
-        <div class="sheetbtns">
-          <button class="btn btn-ghost" @click="showRename = false">取消</button>
-          <button class="btn btn-primary" :disabled="!renameValue.trim()" @click="saveRename">
-            保存
+    <transition name="sheet-pop">
+      <div v-if="menuOpen && playlist" class="sheet-mask" @click.self="menuOpen = false">
+        <div class="sheet" role="dialog" aria-modal="true" aria-label="歌单操作">
+          <div class="grab" />
+          <div class="sh-head">
+            <span class="sh-title">{{ playlist.name }}</span>
+            <button class="iconbtn quiet" aria-label="关闭更多操作" @click="menuOpen = false"><Icon name="close" :size="20" /></button>
+          </div>
+          <button class="sh-item" @click="menuOpen = false; openRename()">
+            <Icon name="edit" :size="20" /> 重命名歌单
+          </button>
+          <button class="sh-item" @click="menuOpen = false; downloadAll()">
+            <Icon name="download" :size="20" /> 下载全部
+          </button>
+          <button class="sh-item danger" @click="menuOpen = false; remove()">
+            <Icon name="trash" :size="20" /> 删除歌单
           </button>
         </div>
       </div>
-    </div>
+    </transition>
+
+    <transition name="sheet-pop">
+      <div v-if="showRename" class="sheet-mask" @click.self="showRename = false">
+        <div class="sheet" role="dialog" aria-modal="true" aria-label="重命名歌单">
+          <div class="grab" />
+          <div class="sh-head">
+            <span class="sh-title">重命名歌单</span>
+            <button class="iconbtn quiet" aria-label="关闭重命名" @click="showRename = false"><Icon name="close" :size="20" /></button>
+          </div>
+          <div class="pad mt8">
+            <label class="meta" for="playlist-name">歌单名称</label><input id="playlist-name" v-model="renameValue" class="nanofield mt12" maxlength="40" aria-label="歌单名称" />
+            <label class="description-label" for="playlist-description">简介</label><textarea id="playlist-description" v-model="descriptionValue" class="description-input" rows="3" maxlength="2000" placeholder="添加这个歌单的简介" />
+            <p class="meta">修改后会立即保存到本地。</p>
+            <input
+              v-model="renameValue"
+              class="nanofield mt12"
+              maxlength="40"
+              placeholder="歌单名称"
+              @keyup.enter="saveRename"
+            />
+          </div>
+          <div class="sheetbtns">
+            <button class="btn btn-ghost" @click="showRename = false">取消</button>
+            <button class="btn btn-primary" :disabled="!renameValue.trim()" @click="saveRename">
+              保存
+            </button>
+          </div>
+        </div>
+      </div>
+    </transition>
   </div>
 </template>
 
 <style scoped>
-.appbar .ttl {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.hero {
-  position: relative;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  min-height: 268px;
-  padding: calc(var(--safe-top) + 58px) 20px 16px;
-  overflow: hidden;
-  isolation: isolate;
-}
-.hero-art {
-  position: absolute;
-  inset: -12%;
-  z-index: 0;
-  background-position: center;
-  background-size: cover;
-  filter: blur(34px) saturate(1.15);
-  transform: scale(1.12);
-  opacity: 0.72;
-}
-.hero-art.flat {
-  background-image: radial-gradient(circle at 50% 30%, var(--tint-softer), var(--porcelain-2));
-}
-.hero-veil {
-  background: linear-gradient(
-    180deg,
-    rgba(0, 0, 0, 0.3) 0%,
-    rgba(0, 0, 0, 0.04) 26%,
-    rgba(0, 0, 0, 0) 56%,
-    var(--porcelain) 99%
-  );
-}
-.hero-body {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  width: 100%;
-  max-width: 340px;
-}
-.hero-cover {
-  width: 128px;
-  height: 128px;
-  border-radius: 21px;
-  box-shadow: var(--sh-3);
-  display: grid;
-  place-items: center;
-  color: var(--ink-3);
-}
-.hero-badge {
-  position: absolute;
-  left: 8px;
-  bottom: 8px;
-}
-.hero-title {
-  margin-top: 14px;
-  font-family: var(--serif);
-  font-size: 25px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--ink);
-}
-.hero-by {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--ink-2);
-}
-.byline {
-  font-weight: 550;
-  color: var(--ink);
-}
-.bysep {
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--ink-4);
-}
-.hero-stats {
-  margin-top: 5px;
-  font-size: 11.5px;
-  color: var(--ink-4);
-  font-variant-numeric: tabular-nums;
-}
-.actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 16px;
-}
-.actions .btn {
-  flex: 1;
-  justify-content: center;
-}
-.actions .iconbtn {
-  width: 44px;
-  height: 44px;
-  flex: none;
-}
-.actions .iconbtn:disabled {
-  opacity: 0.45;
-}
-.more-btn {
-  margin-left: auto;
-}
-.playlist-page {
-  padding-top: 0;
-}
-.playlist-page > .appbar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 6;
-  height: calc(var(--safe-top) + 56px);
-  padding: var(--safe-top) 14px 0;
-}
-.appbar .on-art {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.16);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
-}
-.tracks-head .act {
-  margin: -10px 0;
-  padding: 12px 6px;
-  min-height: 44px;
-  display: inline-flex;
-  align-items: center;
-  color: var(--ink-3);
-  font-size: 12px;
-  font-weight: 500;
-}
-.playlist-page.selection-active {
-  padding-bottom: calc(var(--dock-h) + 118px);
-}
-.selbar {
-  position: fixed;
-  left: 50%;
-  bottom: calc(var(--dock-h) + 10px);
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: min(calc(100% - 24px), 600px);
-  padding: 6px 8px;
-  border-radius: var(--r-pill);
-  background: var(--ink);
-  color: var(--ink-inv);
-  box-shadow: var(--sh-3);
-  transform: translateX(-50%);
-}
-.selcancel {
-  height: 44px;
-  padding: 0 10px;
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--ink-inv);
-  opacity: 0.72;
-}
-.selcount {
-  display: flex;
-  align-items: baseline;
-  gap: 4px;
-  margin-right: auto;
-  font-size: 10.5px;
-  color: var(--ink-inv);
-  opacity: 0.66;
-}
-.selcount em {
-  font-style: normal;
-  font-size: 19px;
-  font-weight: 600;
-  color: var(--ink-inv);
-  font-variant-numeric: tabular-nums;
-  opacity: 1;
-}
-.selacts {
-  display: flex;
-  gap: 2px;
-}
-.selacts button {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  width: 52px;
-  min-height: 44px;
-  border-radius: var(--r-md);
-  font-size: 10px;
-  color: var(--ink-inv);
-  opacity: 0.78;
-}
-.selacts button.danger {
-  color: var(--cinnabar);
-  opacity: 1;
-}
-.selacts button:disabled {
-  opacity: 0.35;
-}
-.nanofield {
-  width: 100%;
-  height: 46px;
-  padding: 0 13px;
-  border-radius: var(--r-md);
-  background: var(--porcelain-2);
-  border: 1px solid var(--line);
-  font-size: 14px;
-  color: var(--ink);
-}
-.sheetbtns {
-  display: flex;
-  gap: 8px;
-  padding: 14px 20px 4px;
-}
-.sheetbtns .btn {
-  flex: 1;
-  justify-content: center;
-}
-.rows {
-  padding-bottom: 4px;
-}
-
+.playlist-page{padding-top:0}.detail-header{padding-top:var(--safe-top);background:linear-gradient(130deg,var(--tint-softer),var(--porcelain-2));color:var(--ink);border-bottom:1px solid var(--line)}
+.detail-header .appbar{height:56px;padding:0 12px;display:flex;align-items:center;justify-content:space-between}.detail-header .appbar .ttl{font-size:17px;font-weight:600}.detail-header .iconbtn{width:44px;height:44px;color:inherit;flex:none}.header-spacer{width:44px}
+.hero{display:flex;align-items:center;gap:16px;padding:15px var(--pad) 13px}.hero-cover{flex:0 0 104px;width:104px;height:104px;border-radius:16px;overflow:hidden;background:var(--surface-2);box-shadow:0 8px 24px #173b2d16}.hero-cover img{width:100%;height:100%;object-fit:cover}.hero-copy{flex:1;min-width:0}.hero-title{margin:0;font-size:21px;font-weight:700;line-height:1.4;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.hero-source{margin-top:9px;font-size:12px;color:var(--ink-3)}.hero-stats{margin-top:5px;font-size:11px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.playlist-description{padding:0 var(--pad);margin:0;font-size:12px;line-height:1.6;color:var(--ink-3);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.detail-tools{display:flex;align-items:center;justify-content:space-around;gap:4px;padding:5px var(--pad) 8px}.detail-tools button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:0 8px;font-size:12px;color:var(--ink-2)}.detail-tools button:disabled{opacity:.4}
+.list-sticky-tools{padding:8px 0 5px;background:var(--surface)}.actions{display:flex;align-items:center;gap:3px;min-height:52px;margin:0 var(--pad);padding:4px 5px;background:var(--surface-2);border:1px solid var(--line);border-radius:15px}.play{display:flex;align-items:center;gap:9px;flex:1;min-width:0;min-height:44px;text-align:left}.play strong{font-size:15px;font-weight:600}.play small{font-size:11px;color:var(--ink-3)}.play-icon{display:grid;place-items:center;width:34px;height:34px;flex:none;border-radius:50%;background:var(--brand-strong);color:var(--surface)}.actions .iconbtn{width:42px;height:44px;flex:none;color:var(--ink-3)}.actions button:disabled{opacity:.4}
+.track-search{background:var(--porcelain-2)}.selection-head{display:flex;align-items:center;justify-content:space-between;padding:0 var(--pad);font-size:13px;color:var(--ink-3)}.selection-head button{min-height:44px;padding:0 6px;color:var(--ink)}
+.rows{padding-top:10px;padding-bottom:8px}.rows :deep(.songrow){padding-left:0;padding-right:0}.list-more{margin:14px 0 4px}.playlist-page.selection-active{padding-bottom:calc(var(--dock-h) + 102px)}
+.selbar{position:fixed;left:50%;bottom:calc(var(--dock-h) + 8px);z-index:40;display:flex;align-items:center;gap:6px;width:min(calc(100% - 24px),600px);padding:8px;border-radius:14px;border:1px solid var(--line);background:var(--surface);color:var(--ink);box-shadow:var(--sh-2);transform:translateX(-50%)}.selcancel{height:44px;padding:0 8px;font-size:13px;color:var(--ink-2)}.selcount{display:flex;align-items:baseline;gap:4px;margin-right:auto;font-size:11px;color:var(--ink-3)}.selcount em{font-style:normal;font-size:19px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}.selacts{display:flex;gap:2px}.selacts button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;width:48px;min-height:48px;border-radius:8px;font-size:11px;color:var(--ink-2)}.selacts button.danger{color:var(--cinnabar)}.selacts button:disabled{opacity:.35}
+.nanofield{width:100%;height:48px;padding:0 13px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);font-size:15px;color:var(--ink)}.description-label{display:block;margin-top:14px;color:var(--ink-3);font-size:12px}.description-input{width:100%;padding:10px 13px;margin-top:7px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);color:var(--ink);font:inherit;resize:vertical;user-select:text}.sheetbtns{display:flex;gap:8px;padding:14px var(--pad) 4px}.sheetbtns .btn{flex:1;justify-content:center}.empty{min-height:240px;padding:30px var(--pad);gap:12px}
+@media(max-width:375px){.hero{gap:13px;padding-top:12px}.hero-cover{flex-basis:94px;width:94px;height:94px}.hero-title{font-size:19px}.detail-tools{gap:2px}.detail-tools button{font-size:11px;gap:4px;padding:0 6px}.actions .iconbtn{width:40px}.play{gap:7px}.play strong{font-size:14px}}
+@media(min-width:768px){.detail-header,.playlist-page>.list-sticky-tools,.playlist-page>.rows,.playlist-page>.empty{max-width:980px;margin-left:auto;margin-right:auto}.hero{gap:22px;padding-top:20px}.hero-cover{flex-basis:128px;width:128px;height:128px}.hero-title{font-size:24px}.hero-source{font-size:13px}.hero-stats{font-size:12px}}
 </style>

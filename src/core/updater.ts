@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core'
 import { httpRequest } from './net'
 import { Downloader, External, type DownloadProgressEvent } from './native/plugins'
 import { notify } from './plugin/manager'
+import { compareVersions } from './version'
 import {
   DEFAULT_BACKUP,
   DEFAULT_PRIMARY,
@@ -41,6 +42,7 @@ interface StoredUpdate {
   autoCheck: boolean
   ignoredTag: string
   lastChecked: number
+  lastAutoPromptDay?: string
   latest: ReleaseInfo | null
   mirrorPrimary?: string
   mirrorBackup?: string
@@ -59,8 +61,10 @@ export const updateState = reactive({
   ignoredTag: '',
   autoCheck: true,
   lastChecked: 0,
+  lastAutoPromptDay: '',
   error: '',
   downloadedFileName: '',
+  downloadedPath: '',
   needsPermission: false,
   /** 下载加速：主用 / 备用线路 id（见 update-mirror.ts 的 MIRRORS）。 */
   mirrorPrimary: DEFAULT_PRIMARY,
@@ -74,6 +78,7 @@ export const updateState = reactive({
 })
 
 let progressBound = false
+let pendingCheck: Promise<ReleaseInfo | null> | null = null
 
 function persist(): void {
   try {
@@ -81,6 +86,7 @@ function persist(): void {
       autoCheck: updateState.autoCheck,
       ignoredTag: updateState.ignoredTag,
       lastChecked: updateState.lastChecked,
+      lastAutoPromptDay: updateState.lastAutoPromptDay,
       latest: updateState.latest,
       mirrorPrimary: updateState.mirrorPrimary,
       mirrorBackup: updateState.mirrorBackup,
@@ -99,6 +105,7 @@ function restore(): void {
     if (typeof saved.autoCheck === 'boolean') updateState.autoCheck = saved.autoCheck
     if (typeof saved.ignoredTag === 'string') updateState.ignoredTag = saved.ignoredTag
     if (Number.isFinite(saved.lastChecked)) updateState.lastChecked = saved.lastChecked
+    if (typeof saved.lastAutoPromptDay === 'string') updateState.lastAutoPromptDay = saved.lastAutoPromptDay
     if (saved.latest?.tag) updateState.latest = saved.latest
     if (saved.mirrorPrimary) updateState.mirrorPrimary = saved.mirrorPrimary
     if (saved.mirrorBackup) updateState.mirrorBackup = saved.mirrorBackup
@@ -110,28 +117,19 @@ function restore(): void {
   } catch {}
 }
 
-function versionSegments(value: string): number[] {
-  return (value.replace(/^v/i, '').match(/\d+/g) ?? []).map((part) => Number(part))
-}
-
-/** > 0 when a is newer than b. */
-function compareVersions(a: string, b: string): number {
-  const left = versionSegments(a)
-  const right = versionSegments(b)
-  const length = Math.max(left.length, right.length)
-  for (let index = 0; index < length; index++) {
-    const diff = (left[index] ?? 0) - (right[index] ?? 0)
-    if (diff !== 0) return diff
-  }
-  return 0
-}
-
 function refreshHasUpdate(): void {
-  updateState.hasUpdate = Boolean(
-    updateState.latest &&
-      updateState.latest.tag !== updateState.ignoredTag &&
-      compareVersions(updateState.latest.tag, updateState.currentVersion) > 0
-  )
+  let newer = false
+  if (updateState.latest && updateState.latest.tag !== updateState.ignoredTag) {
+    try {
+      // -test.N is based on the already-published core version, not an upgrade target
+      // for that same old release; the next official core version should notify testers.
+      const baseline = updateState.currentVersion.replace(/-test\.\d+$/, '')
+      newer = compareVersions(updateState.latest.tag, baseline) > 0
+    } catch {
+      newer = false
+    }
+  }
+  updateState.hasUpdate = newer
 }
 
 function parseRelease(data: any): ReleaseInfo | null {
@@ -189,12 +187,19 @@ async function fetchLatestRelease(): Promise<{ status: number; data: any }> {
   return { status: lastStatus || 502, data: null }
 }
 
-export async function checkForUpdate(options: { force?: boolean; silent?: boolean } = {}): Promise<ReleaseInfo | null> {
+export function checkForUpdate(options: { force?: boolean; silent?: boolean } = {}): Promise<ReleaseInfo | null> {
+  // 冷启动、前台和手动检查并发时等待同一次请求，不能把旧缓存当成新结果。
+  if (pendingCheck) return pendingCheck
   const force = options.force ?? false
-  if (updateState.checking) return updateState.latest
   if (!force && Date.now() - updateState.lastChecked < CHECK_INTERVAL) {
-    return updateState.latest
+    return Promise.resolve(updateState.latest)
   }
+  pendingCheck = fetchAndStoreUpdate(options)
+  return pendingCheck
+}
+
+async function fetchAndStoreUpdate(options: { force?: boolean; silent?: boolean }): Promise<ReleaseInfo | null> {
+  const force = options.force ?? false
   updateState.checking = true
   updateState.error = ''
   try {
@@ -225,7 +230,25 @@ export async function checkForUpdate(options: { force?: boolean; silent?: boolea
     return null
   } finally {
     updateState.checking = false
+    pendingCheck = null
   }
+}
+
+function localDay(now: Date): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+/** 检查缓存和弹出限频分开：按设备本地日计算，而不是 UTC 或滚动 24 小时。 */
+export function canAutoPromptUpdate(now = new Date()): boolean {
+  return updateState.autoCheck && updateState.hasUpdate && !updateState.downloading &&
+    !updateState.installing && updateState.lastAutoPromptDay !== localDay(now)
+}
+
+/** 仅在更新页面确实导航成功且仍处前台时调用。 */
+export function markAutoUpdatePromptShown(now = new Date()): void {
+  if (!canAutoPromptUpdate(now)) return
+  updateState.lastAutoPromptDay = localDay(now)
+  persist()
 }
 
 export function setAutoCheck(value: boolean): void {
@@ -251,11 +274,11 @@ function bindProgress(): void {
 }
 
 export async function installDownloadedUpdate(): Promise<void> {
-  if (!updateState.downloadedFileName) return
+  if (!updateState.downloadedFileName && !updateState.downloadedPath) return
   updateState.installing = true
   updateState.error = ''
   try {
-    const result = await External.installApk({ fileName: updateState.downloadedFileName })
+    const result = await External.installApk({ fileName: updateState.downloadedFileName, path: updateState.downloadedPath || undefined })
     if (result?.needsPermission) {
       updateState.needsPermission = true
       notify('请允许本应用安装未知应用，然后回来再点一次安装')
@@ -339,7 +362,7 @@ export async function downloadUpdate(force = false): Promise<void> {
     await installDownloadedUpdate()
     return
   }
-  if (force) updateState.downloadedFileName = ''
+  if (force) { updateState.downloadedFileName = ''; updateState.downloadedPath = '' }
   updateState.downloading = true
   updateState.progress = 0
   updateState.error = ''
@@ -357,7 +380,7 @@ export async function downloadUpdate(force = false): Promise<void> {
     try {
       updateState.activeMirror = mirrorLabel(mirror.id)
       updateState.progress = 0
-      const result = await Downloader.download({
+      const result = await Downloader.downloadUpdate({
         id: 'update:' + release.tag,
         url: mirrorUrl(mirror.prefix, release.apkUrl),
         fileName: release.apkName
@@ -368,12 +391,13 @@ export async function downloadUpdate(force = false): Promise<void> {
         if (diff > release.apkSize * 0.02) {
           lastError = `${mirror.label} 返回的文件不完整，已换线路`
           try {
-            await Downloader.delete({ fileName: result.fileName })
+            await Downloader.deleteUpdate({ path: result.path })
           } catch {}
           continue
         }
       }
       updateState.downloadedFileName = result.fileName
+      updateState.downloadedPath = result.path
       updateState.progress = 1
       lastError = ''
       break

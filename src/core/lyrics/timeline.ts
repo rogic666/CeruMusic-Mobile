@@ -79,6 +79,43 @@ export function shiftTimedLyrics<T extends TimedLyricLine>(lines: T[], offsetMs:
   })
 }
 
+/** 单个字符大致唱多久：中日韩 235ms、空白 1ms、其余 95ms。 */
+function charWeight(char: string): number {
+  if (/\s/.test(char)) return 1
+  return /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(char) ? 235 : 95
+}
+
+/**
+ * 没有字级时间时，把整行按字数均摊成逐字时间，交给系统歌词 / Lyricon 做逐字填充。
+ *
+ * 共享出去的那条歌词条本身不会做补间：只给行级时间的话，能看到的永远只有
+ * 「整行换行」，和播放页里的逐字进度看起来不是一个东西。这里直接生成字级时间，
+ * 让同一份歌词在系统歌词、锁屏、灵动岛上也能跟着唱。
+ */
+export function estimateLyricWords(
+  text: string,
+  start: number,
+  end: number
+): Array<{ start: number; end: number; text: string }> {
+  const chars = Array.from(String(text ?? ''))
+  if (!chars.length) return []
+  const gap = Number.isFinite(end) && end > start ? Math.min(end - start, 15000) : 5000
+  const sung = Math.max(300, Math.min(gap, estimateSungDuration(text)))
+  const weights = chars.map(charWeight)
+  const totalWeight = weights.reduce((sum, value) => sum + value, 0) || 1
+  const words: Array<{ start: number; end: number; text: string }> = []
+  let acc = 0
+  for (let index = 0; index < chars.length; index += 1) {
+    const from = Math.round((acc / totalWeight) * sung)
+    acc += weights[index]
+    const to = Math.round((acc / totalWeight) * sung)
+    const wordStart = start + from
+    const wordEnd = start + Math.max(from + 1, to)
+    words.push({ start: wordStart, end: wordEnd, text: chars[index] })
+  }
+  return words
+}
+
 /** 传给原生（Lyricon / 系统歌词）的行结构，键名要和 MediaPlaybackService 对齐。 */
 export interface NativeLyricLine {
   start: number
@@ -100,6 +137,9 @@ export function toNativeLyricLines(lines: TimedLyricLine[], offsetMs = 0): Nativ
       .sort((left, right) => left.startTimeMs - right.startTimeMs),
     offsetMs
   )
+  // Intent extra 走 Binder，超过 ~1MB 会直接抛 TransactionTooLarge；
+  // 预估出来的逐字时间只是锦上添花，超过预算就退回整行进度。
+  let wordBudget = 5000
   return ordered.map((line, index) => {
     const start = Math.max(0, Math.round(line.startTimeMs))
     const rawEnd = Number(line.endTimeMs)
@@ -111,13 +151,21 @@ export function toNativeLyricLines(lines: TimedLyricLine[], offsetMs = 0): Nativ
         : nextStart > start
           ? nextStart
           : start + 5000
-    const words = line.words?.length
-      ? line.words.map((word) => ({
-          start: Math.max(0, Math.round(word.startTimeMs)),
-          end: Math.max(Math.round(word.startTimeMs), Math.round(word.endTimeMs)),
-          text: word.text
-        }))
-      : undefined
+    let words: Array<{ start: number; end: number; text: string }> | undefined
+    if (line.words?.length) {
+      words = line.words.map((word) => ({
+        start: Math.max(0, Math.round(word.startTimeMs)),
+        end: Math.max(Math.round(word.startTimeMs), Math.round(word.endTimeMs)),
+        text: word.text
+      }))
+      wordBudget -= words.length
+    } else if (wordBudget > 0) {
+      const estimated = estimateLyricWords(line.text, start, end)
+      if (estimated.length && estimated.length <= wordBudget) {
+        words = estimated
+        wordBudget -= estimated.length
+      }
+    }
     return {
       start,
       end,
@@ -164,10 +212,23 @@ export function wordCharRanges(line: TimedLyricLine): WordCharRange[] {
   return ranges
 }
 
+/** 中日韩字符按 235ms、其余（英文/数字/标点）按 95ms 粗估一个字唱多久。 */
+function estimateSungDuration(text: string): number {
+  let ms = 0
+  for (const char of Array.from(String(text ?? ''))) {
+    if (/\s/.test(char)) continue
+    ms += /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(char) ? 235 : 95
+  }
+  return Math.max(800, ms)
+}
+
 /**
  * 当前应该变色的字数。
  * 有逐字时间就按词推进（每个词内部再按比例补间），没有就按整行线性推进。
- * 行的有效结束时间最长按 15 秒计算，避免缺失行尾时一行拖完整首歌。
+ *
+ * 行级时间里的 `endTimeMs` 往往是「下一行开始」，把间奏也算进去了，
+ * 直接用会让变色一路慢慢爬到下一行、听起来像不跟唱；这里按字数估一个
+ * 演唱时长（并夹在行间隔之内），唱完立即整行点亮。
  */
 export function sungCharCount(line: TimedLyricLine, nowMs: number): number {
   const total = Array.from(String(line.text ?? '')).length
@@ -187,9 +248,9 @@ export function sungCharCount(line: TimedLyricLine, nowMs: number): number {
   }
   const start = line.startTimeMs
   const rawEnd = Number(line.endTimeMs)
-  let end = Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 5000
-  end = Math.min(end, start + 15000)
+  const gap = Number.isFinite(rawEnd) && rawEnd > start ? Math.min(rawEnd - start, 15000) : 5000
+  const sung = Math.min(gap, estimateSungDuration(line.text))
   if (nowMs <= start) return 0
-  if (nowMs >= end) return total
-  return Math.min(total, Math.floor(((nowMs - start) / (end - start)) * total))
+  if (nowMs >= start + sung) return total
+  return Math.min(total, Math.floor(((nowMs - start) / sung) * total))
 }

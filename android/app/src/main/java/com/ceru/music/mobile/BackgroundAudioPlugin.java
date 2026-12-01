@@ -48,8 +48,13 @@ public class BackgroundAudioPlugin extends Plugin {
         Context context = getContext();
         Intent intent = new Intent(context, MediaPlaybackService.class)
                 .setAction(MediaPlaybackService.ACTION_PROGRESS);
+        intent.putExtra("id", call.getString("id", ""));
         intent.putExtra("position", doubleToLong(call, "position"));
         intent.putExtra("duration", doubleToLong(call, "duration"));
+        // 开关可能在播放中途改变，进度同步顺便带上，下一拍就生效。
+        if (call.hasOption("islandCompat")) {
+            intent.putExtra("islandCompat", call.getBoolean("islandCompat", false));
+        }
         context.startService(intent);
         call.resolve();
     }
@@ -59,6 +64,7 @@ public class BackgroundAudioPlugin extends Plugin {
         Context context = getContext();
         Intent intent = new Intent(context, MediaPlaybackService.class)
                 .setAction(MediaPlaybackService.ACTION_SEEK);
+        intent.putExtra("id", call.getString("id", ""));
         intent.putExtra("position", doubleToLong(call, "position"));
         intent.putExtra("duration", doubleToLong(call, "duration"));
         context.startService(intent);
@@ -100,7 +106,9 @@ public class BackgroundAudioPlugin extends Plugin {
         intent.putExtra("artist", call.getString("artist", ""));
         intent.putExtra("artwork", call.getString("artwork", ""));
         intent.putExtra("pauseOnNoisy", call.getBoolean("pauseOnNoisy", true));
+        intent.putExtra("mixWithOthers", call.getBoolean("mixWithOthers", true));
         intent.putExtra("playing", call.getBoolean("playing", false));
+        intent.putExtra("id", call.getString("id", ""));
         intent.putExtra("position", doubleToLong(call, "position"));
         intent.putExtra("duration", doubleToLong(call, "duration"));
         if (foreground) {

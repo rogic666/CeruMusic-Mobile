@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
 import OptionSheet from '@/components/OptionSheet.vue'
 import { settingsState, updateSettings } from '@/core/settings'
-import { clearQueue, playerState, setMode, setQuality } from '@/core/playback/player'
+import {
+  clearHistory,
+  clearQueue,
+  playerState,
+  refreshBackgroundMetadata,
+  setMode,
+  setQuality
+} from '@/core/playback/player'
 import { notify, pluginState } from '@/core/plugin/manager'
 import { availableQualities, qualityDescription, qualityLabel } from '@/core/quality'
 import { authState, displayName, login, logout } from '@/core/auth'
@@ -13,15 +20,19 @@ import {
   downloadFolderLabel,
   downloadSummary,
   formatDownloadTemplate,
+  hasCustomDownloadFolder,
   resetDownloadFolder
 } from '@/core/downloads'
+import { refreshMusicFolders } from '@/core/local/folders'
 import { libraryState } from '@/core/library'
 import { updateState } from '@/core/updater'
 import type { Track } from '@/core/track'
-import type { AccentColor } from '@/core/settings'
+import type { AccentColor, AppFont } from '@/core/settings'
 import { confirmAction } from '@/core/confirm'
+import { audioCacheSize, clearAudioCache } from '@/core/cache/audioCache'
 
 const router = useRouter()
+const route = useRoute()
 const appVersion = __APP_VERSION__
 const REPO_URL = 'https://github.com/baipiao5555/CeruMusic-Mobile'
 const UPSTREAM_URL = 'https://github.com/timeshiftsauce/CeruMusic'
@@ -53,20 +64,41 @@ async function signOut(): Promise<void> {
 }
 
 const sections = [
-  { id: 'account', label: '账号' },
-  { id: 'appearance', label: '外观' },
-  { id: 'playback', label: '播放' },
-  { id: 'lyrics', label: '歌词' },
-  { id: 'download', label: '下载' },
-  { id: 'data', label: '数据' },
-  { id: 'about', label: '关于' }
+  { id: 'account', label: '账号', icon: 'user', description: '澜音账号与云端歌单' },
+  { id: 'appearance', label: '外观', icon: 'image', description: '主题、背景、主题色与字体' },
+  { id: 'playback', label: '播放', icon: 'volume', description: '音质、播放行为与混音' },
+  { id: 'lyrics', label: '歌词', icon: 'lyrics', description: '字号、偏移、匹配与共享' },
+  { id: 'download', label: '下载', icon: 'download', description: '音质、文件名与并发数量' },
+  { id: 'data', label: '数据', icon: 'cloud', description: '音源、同步、下载与日志' },
+  { id: 'about', label: '关于', icon: 'info', description: '版本、更新与开源信息' }
 ]
 
-const activeSection = ref('account')
+const activeSection = computed(() => {
+  const value = String(route.query.section ?? '')
+  return sections.some(section => section.id === value) ? value : ''
+})
+const activeLabel = computed(() => sections.find(section => section.id === activeSection.value)?.label ?? '设置')
+const directoryHome = computed(() => !activeSection.value)
+const searching = computed(() => Boolean(settingsQuery.value.trim()))
 
 function jumpTo(id: string): void {
-  activeSection.value = id
-  document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  settingsQuery.value = ''
+  searchOpen.value = false
+  void router.push({ path: '/settings', query: { section: id } })
+}
+
+function goBack(): void {
+  if (activeSection.value) {
+    if (window.history.state?.back) router.back()
+    else void router.replace('/settings')
+  } else {
+    router.back()
+  }
+}
+
+function sectionVisible(id: string): boolean {
+  if (searching.value) return groupVisible(id)
+  return activeSection.value === id
 }
 
 const searchOpen = ref(false)
@@ -78,20 +110,26 @@ function toggleSearch(): void {
 }
 
 const ROW_TERMS: Record<string, string> = {
-  'account:login': '账号 登录 退出 澜音 同步 歌单',
+  'account:login': '账号 登录 退出 澜音 云端 歌单',
   'appearance:theme': '外观 主题 跟随系统 浅色 深色 夜间',
+  'appearance:background': '背景 自定义 图片 视频 壁纸 遮罩 模糊',
   'appearance:accent': '主题色 强调色 青绿 蓝色 紫色 橙色 配色',
   'playback:quality': '播放 默认音质 音质 自动 最高 无损',
   'playback:mode': '播放模式 顺序播放 列表循环 单曲循环 随机播放',
   'playback:speed': '播放速度 倍速 0.75 1.5 2',
   'lyrics:scale': '歌词字号 字号 大小 特大',
+  'appearance:font': '字体 字体族 宋体 楷体 等宽 系统',
   'lyrics:offset': '歌词偏移 延迟 提前 校准 秒',
   'lyrics:show': '显示歌词 歌词',
   'lyrics:cloud': '自动匹配云歌词 云歌词 歌词',
   'lyrics:shared': '启用歌词共享 歌词共享 共享',
   'lyrics:sharedTranslation': '共享翻译 翻译 歌词',
   'playback:keepScreenOn': '播放时保持亮屏 亮屏 屏幕',
+  'playback:cache': '播放缓存 缓存 流量 离线 重听',
+  'playback:cacheClear': '清理播放缓存 缓存 清理 删除 占用',
+  'playback:island': '岛歌词 歌词 岛 灵动 锁屏 车载 媒体标题 兼容',
   'playback:headset': '耳机拔出时暂停 耳机 暂停',
+  'playback:mix': '与其他应用同时播放 同时播放 混音 音频焦点 其他应用',
   'playback:fallback': '播放失败自动切换音源 音源 失败 切换',
   'playback:swipePlayer': '播放页左右滑动切歌 手势 滑动 切歌',
   'playback:swipeTabs': '主页面左右滑动切换 手势 滑动 页面',
@@ -103,13 +141,14 @@ const ROW_TERMS: Record<string, string> = {
   'download:cover': '下载封面 封面 专辑图 图片',
   'data:plugins': '音源插件 插件 音源',
   'data:cloud': '云端歌单 歌单 同步 云',
+  'data:sync': '同步 WebDAV 备份 恢复 安全凭据 NAS',
   'data:downloads': '下载管理 下载 离线',
   'data:logs': '运行日志 日志',
   'data:verbose': '详细日志 日志 调试',
   'data:clear': '清除播放记录 清除 队列 历史 播放记录',
   'data:reset': '恢复默认设置 恢复 默认 重置',
   'about:scope': '版本 关于 应用 插件协议',
-  'about:autoUpdate': '插件自动更新 插件 更新',
+  'about:autoUpdate': '自动检查音源更新 插件 更新',
   'about:update': '检查更新 版本 更新 升级'
 }
 
@@ -163,6 +202,43 @@ const lyricScales = [
   { value: 1.25, label: '特大' }
 ]
 const offsetOptions = Array.from({ length: 21 }, (_, index) => (index - 10) / 10)
+const appFonts: Array<{ value: AppFont; label: string; hint: string }> = [
+  { value: 'system', label: '系统默认', hint: '跟随手机 UI 字体，最稳妥' },
+  { value: 'wenkai', label: '文楷 · 内置', hint: '随包内附的楷体，任何机型都有效' },
+  { value: 'smiley', label: '得意黑 · 内置', hint: '窄体黑体，标题很有劲' },
+  { value: 'serif', label: '宋体 · 内置衬线', hint: '标题正文都变成衬线，像唱片内页' },
+  { value: 'mono', label: '等宽', hint: '字距均匀，像歌词本打出来的' }
+]
+
+const cacheBytes = ref(0)
+const cacheSizeLabel = computed(() => {
+  const bytes = cacheBytes.value
+  if (!bytes) return '暂无缓存 · 播过的歌会自动留在这里'
+  const mb = bytes / 1024 / 1024
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`
+})
+
+async function refreshCache(): Promise<void> {
+  cacheBytes.value = await audioCacheSize()
+}
+
+async function clearCache(): Promise<void> {
+  if (!cacheBytes.value) return
+  await clearAudioCache()
+  cacheBytes.value = 0
+  notify('播放缓存已清理')
+}
+
+/** 岛歌词兼容会影响媒体标题，切换后立刻让原生重算一次。 */
+function toggleIslandCompat(): void {
+  updateSettings({ islandCompat: !settingsState.islandCompat })
+  refreshBackgroundMetadata()
+}
+
+onMounted(() => {
+  void refreshCache()
+  void refreshMusicFolders()
+})
 
 const previewTrack = {
   id: 'preview',
@@ -215,8 +291,10 @@ const lyricScaleLabel = computed(() => {
   const option = lyricScales.find((item) => item.value === settingsState.lyricScale)
   return `${option?.label ?? '标准'} · ${Math.round(settingsState.lyricScale * 100)}%`
 })
-const lyricOffsetLabel = computed(
-  () =>
+const fontFamilyLabel = computed(
+  () => appFonts.find((font) => font.value === settingsState.fontFamily)?.label ?? '系统默认'
+)
+const lyricOffsetLabel = computed(() =>
     `${settingsState.lyricOffsetMs >= 0 ? '+' : ''}${(settingsState.lyricOffsetMs / 1000).toFixed(1)} 秒`
 )
 const concurrencyLabel = computed(() => `${settingsState.downloadConcurrency} 个`)
@@ -224,26 +302,32 @@ const concurrencyLabel = computed(() => `${settingsState.downloadConcurrency} �
 async function pickDownloadFolder(): Promise<void> {
   try {
     const picked = await chooseDownloadFolder()
-    if (!picked.uri) return
-    updateSettings({
-      downloadDirectoryUri: picked.uri,
-      downloadDirectoryLabel: picked.label
-    })
-    notify('下载位置已更新，新下载的歌曲会保存到该目录')
+    if (picked.cancelled) return
+    if (picked.error) {
+      notify(`无法设置下载位置：${picked.error}`)
+      return
+    }
+    if (picked.changed) notify('下载位置已更新，新下载的歌曲会保存到该文件夹')
   } catch (error: any) {
-    const message = String(error?.message ?? '')
-    if (!message.includes('取消')) notify(`无法打开目录选择器：${message}`)
+    notify(`无法打开目录选择器：${error?.message ?? ''}`)
   }
 }
 
 async function useDefaultFolder(): Promise<void> {
-  try {
-    await resetDownloadFolder()
-  } catch {}
-  updateSettings({ downloadDirectoryUri: '', downloadDirectoryLabel: '' })
-  notify('已恢复为应用专属目录')
+  await resetDownloadFolder()
+  notify('已恢复为共享音乐文件夹 Music / CeruMusic，已下载的歌曲不会被移动')
 }
 const runningPlugins = computed(() => pluginState.plugins.filter((plugin) => plugin.running).length)
+
+function sectionValue(id: string): string {
+  if (id === 'account') return authState.authenticated ? displayName() : '未登录'
+  if (id === 'appearance') return themeLabel.value
+  if (id === 'playback') return '12 项'
+  if (id === 'lyrics') return '6 项'
+  if (id === 'download') return '3 项'
+  if (id === 'data') return `${pluginState.plugins.length} 个音源`
+  return `v${appVersion}`
+}
 
 /* ---------- 选择器 ---------- */
 type PickOption = { value: string | number; label: string; desc?: string }
@@ -253,6 +337,7 @@ type PickerKey =
   | 'mode'
   | 'speed'
   | 'lyricScale'
+  | 'fontFamily'
   | 'lyricOffset'
   | 'downloadQuality'
   | 'concurrency'
@@ -336,6 +421,18 @@ const pickerMeta = computed<{
         value: settingsState.lyricScale,
         layout: 'list'
       }
+    case 'fontFamily':
+      return {
+        title: '字体',
+        sub: '界面与歌词一起换，缺字时自动兜底',
+        options: appFonts.map((font) => ({
+          value: font.value,
+          label: font.label,
+          desc: font.hint
+        })),
+        value: settingsState.fontFamily,
+        layout: 'list'
+      }
     case 'lyricOffset':
       return {
         title: '歌词偏移',
@@ -402,6 +499,19 @@ function applyPick(value: string | number): void {
       if (Number.isFinite(scale)) updateSettings({ lyricScale: scale })
       break
     }
+    case 'fontFamily': {
+      const font = String(value)
+      if (
+        font === 'system' ||
+        font === 'serif' ||
+        font === 'wenkai' ||
+        font === 'smiley' ||
+        font === 'mono'
+      ) {
+        updateSettings({ fontFamily: font })
+      }
+      break
+    }
     case 'lyricOffset': {
       const seconds = Number(value)
       if (Number.isFinite(seconds)) updateSettings({ lyricOffsetMs: Math.round(seconds * 1000) })
@@ -430,7 +540,7 @@ async function clearPlaybackData(): Promise<void> {
   if (!ok) return
   clearQueue()
   try {
-    localStorage.removeItem('ceru.history.v1')
+    clearHistory()
   } catch {}
 }
 
@@ -449,6 +559,7 @@ async function resetSettings(): Promise<void> {
     cloudLyrics: true,
     keepScreenOn: true,
     playOnHeadset: true,
+    allowAudioMix: true,
     autoSourceFallback: true
   })
 }
@@ -456,19 +567,20 @@ async function resetSettings(): Promise<void> {
 
 <template>
   <div class="screen">
-    <div class="scroll safe-t-lg">
+    <div class="scroll safe-t-lg" :class="{ 'detail-view': !directoryHome || searching }">
       <div class="navrow">
-        <button class="iconbtn quiet" aria-label="返回" @click="router.back()">
+        <button class="iconbtn quiet" aria-label="返回" @click="goBack">
           <Icon name="back" :size="20" />
         </button>
       </div>
 
       <header class="page-head phead">
         <div>
-          <div class="eyebrow">CERU MUSIC · 本机</div>
-          <h1 class="headline">设置</h1>
+          <div class="eyebrow">{{ searching ? '设置 · 全局搜索' : directoryHome ? 'CERU MUSIC · 本机' : `设置 / ${activeLabel}` }}</div>
+          <h1 class="headline">{{ searching ? '搜索设置' : directoryHome ? '设置' : activeLabel }}</h1>
         </div>
         <div class="page-actions">
+          <span v-if="directoryHome && !searching" class="ver">v{{ appVersion }}</span>
           <button
             class="iconbtn soft"
             :aria-label="searchOpen ? '关闭设置搜索' : '搜索设置项'"
@@ -478,14 +590,6 @@ async function resetSettings(): Promise<void> {
           </button>
         </div>
       </header>
-
-      <div class="metal">
-        <span class="live" />
-        <span>{{ runningPlugins }} 个插件运行中</span>
-        <span class="dot">·</span>
-        <span>{{ qualities.length }} 档音质</span>
-        <span class="ver">v{{ appVersion }}</span>
-      </div>
 
       <div v-if="searchOpen" class="searchfield">
         <Icon name="search" :size="16" />
@@ -501,19 +605,19 @@ async function resetSettings(): Promise<void> {
         </button>
       </div>
 
-      <div class="chip-row jump">
-        <button
-          v-for="section in sections"
-          :key="section.id"
-          class="chip"
-          :class="{ active: activeSection === section.id }"
-          @click="jumpTo(section.id)"
-        >
-          {{ section.label }}
-        </button>
-      </div>
+      <section v-if="directoryHome && !searching" class="settings-directory" aria-label="设置分类">
+        <div class="pgrp directory-grid">
+          <button v-for="section in sections" :key="section.id" class="settingrow tap directory-row" :data-section="section.id" @click="jumpTo(section.id)">
+            <span class="ico"><Icon :name="section.icon" :size="16" /></span>
+            <div class="body"><div class="lab">{{ section.label }}</div><div class="sub">{{ section.description }}</div></div>
+            <span class="val">{{ sectionValue(section.id) }}</span>
+            <Icon name="chevron" :size="15" />
+          </button>
+        </div>
+        <p class="directory-note">进入某个类别后，只显示这一类设置。</p>
+      </section>
 
-      <section id="settings-account" v-if="groupVisible('account')">
+      <section id="settings-account" v-if="sectionVisible('account')">
         <div class="group-title">
           <span class="cn">账号</span>
           <span class="en">Account</span>
@@ -524,9 +628,9 @@ async function resetSettings(): Promise<void> {
             <template v-else>澜</template>
           </div>
           <div class="accbody">
-            <div class="accname">{{ authState.authenticated ? displayName() : '登录同步歌单' }}</div>
+            <div class="accname">{{ authState.authenticated ? displayName() : '澜音云歌单账号' }}</div>
             <div class="accsub">
-              {{ authState.authenticated ? '账号已连接，歌单从电脑端同步' : '登录后歌单与收藏可在多端同步' }}
+              {{ authState.authenticated ? '澜音账号已连接，可读取云歌单' : '登录澜音可读取并导入云歌单' }}
             </div>
           </div>
           <button v-if="authState.authenticated" class="btn btn-ghost btn-sm" @click="signOut">
@@ -536,12 +640,15 @@ async function resetSettings(): Promise<void> {
         </div>
       </section>
 
-      <section id="settings-appearance" v-if="groupVisible('appearance')">
+      <section id="settings-appearance" v-if="sectionVisible('appearance')">
         <div class="group-title">
           <span class="cn">外观</span>
           <span class="en">Appearance</span>
         </div>
         <div class="pgrp">
+          <button v-if="show('appearance:background')" class="settingrow" @click="router.push('/theme-background')">
+            <span class="ico"><Icon name="image" :size="15" /></span><span class="body"><span class="lab">自定义背景</span><span class="sub">本地图片或静音视频 · 可调遮罩与范围</span></span><Icon name="chevron-right" :size="15" />
+          </button>
           <div
             v-if="show('appearance:theme')"
             class="settingrow pickrow"
@@ -578,10 +685,28 @@ async function resetSettings(): Promise<void> {
               />
             </div>
           </div>
+
+          <div
+            v-if="show('appearance:font')"
+            class="settingrow pickrow"
+            role="button"
+            tabindex="0"
+            @click="openPicker('fontFamily')"
+            @keydown.enter.prevent="openPicker('fontFamily')"
+            @keydown.space.prevent="openPicker('fontFamily')"
+          >
+            <span class="ico"><Icon name="size" :size="15" /></span>
+            <div class="body">
+              <div class="lab">字体</div>
+              <div class="sub">界面和歌词一起换</div>
+            </div>
+            <span class="val">{{ fontFamilyLabel }}</span>
+            <Icon name="chevron-down" :size="13" />
+          </div>
         </div>
       </section>
 
-      <section id="settings-playback" v-if="groupVisible('playback')">
+      <section id="settings-playback" v-if="sectionVisible('playback')">
         <div class="group-title">
           <span class="cn">播放</span>
           <span class="en">Playback</span>
@@ -657,6 +782,47 @@ async function resetSettings(): Promise<void> {
             />
           </div>
 
+          <div v-if="show('playback:cache')" class="settingrow">
+            <span class="ico"><Icon name="cloud" :size="15" /></span>
+            <div class="body">
+              <div class="lab">播放缓存</div>
+              <div class="sub">听过的歌留在手机上，重听不再走流量</div>
+            </div>
+            <button
+              class="switch"
+              :class="{ on: settingsState.playbackCache }"
+              role="switch"
+              :aria-checked="settingsState.playbackCache"
+              aria-label="播放缓存"
+              @click="updateSettings({ playbackCache: !settingsState.playbackCache })"
+            />
+          </div>
+
+          <div v-if="show('playback:cacheClear')" class="settingrow">
+            <span class="ico"><Icon name="trash" :size="15" /></span>
+            <div class="body">
+              <div class="lab">清理播放缓存</div>
+              <div class="sub">{{ cacheSizeLabel }}</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" @click="clearCache">清理</button>
+          </div>
+
+          <div v-if="show('playback:island')" class="settingrow">
+            <span class="ico"><Icon name="lyrics" :size="15" /></span>
+            <div class="body">
+              <div class="lab">岛歌词兼容</div>
+              <div class="sub">把歌词发成实时通知，交给系统岛显示</div>
+            </div>
+            <button
+              class="switch"
+              :class="{ on: settingsState.islandCompat }"
+              role="switch"
+              :aria-checked="settingsState.islandCompat"
+              aria-label="岛歌词兼容"
+              @click="toggleIslandCompat"
+            />
+          </div>
+
           <div v-if="show('playback:headset')" class="settingrow">
             <span class="ico"><Icon name="volume" :size="15" /></span>
             <div class="body">
@@ -670,6 +836,22 @@ async function resetSettings(): Promise<void> {
               :aria-checked="settingsState.playOnHeadset"
               aria-label="耳机拔出时暂停"
               @click="updateSettings({ playOnHeadset: !settingsState.playOnHeadset })"
+            />
+          </div>
+
+          <div v-if="show('playback:mix')" class="settingrow">
+            <span class="ico"><Icon name="volume" :size="15" /></span>
+            <div class="body">
+              <div class="lab">与其他应用同时播放</div>
+              <div class="sub">开启后，其他应用播放音乐或视频时，澜音不会被暂停</div>
+            </div>
+            <button
+              class="switch"
+              :class="{ on: settingsState.allowAudioMix }"
+              role="switch"
+              :aria-checked="settingsState.allowAudioMix"
+              aria-label="与其他应用同时播放"
+              @click="updateSettings({ allowAudioMix: !settingsState.allowAudioMix })"
             />
           </div>
 
@@ -723,7 +905,7 @@ async function resetSettings(): Promise<void> {
         </div>
       </section>
 
-      <section id="settings-lyrics" v-if="groupVisible('lyrics')">
+      <section id="settings-lyrics" v-if="sectionVisible('lyrics')">
         <div class="group-title">
           <span class="cn">歌词</span>
           <span class="en">Lyrics</span>
@@ -836,7 +1018,7 @@ async function resetSettings(): Promise<void> {
         </div>
       </section>
 
-      <section id="settings-download" v-if="groupVisible('download')">
+      <section id="settings-download" v-if="sectionVisible('download')">
         <div class="group-title">
           <span class="cn">下载</span>
           <span class="en">Download</span>
@@ -911,9 +1093,9 @@ async function resetSettings(): Promise<void> {
               <div class="lab">下载位置</div>
               <div class="sub">
                 {{
-                  settingsState.downloadDirectoryUri
-                    ? '自定义目录 · 卸载应用不会删除其中的歌曲'
-                    : '应用专属目录 · 卸载应用会一并删除'
+                  hasCustomDownloadFolder()
+                    ? '自定义文件夹 · 卸载应用不会删除其中的歌曲'
+                    : '共享音乐文件夹 · 卸载应用会一并删除'
                 }}
               </div>
             </div>
@@ -922,7 +1104,7 @@ async function resetSettings(): Promise<void> {
           </div>
 
           <div
-            v-if="show('download:folder') && settingsState.downloadDirectoryUri"
+            v-if="show('download:folder') && hasCustomDownloadFolder()"
             class="settingrow pickrow"
             role="button"
             tabindex="0"
@@ -941,15 +1123,15 @@ async function resetSettings(): Promise<void> {
           <div v-if="show('download:lyrics')" class="settingrow">
             <span class="ico"><Icon name="lyrics" :size="15" /></span>
             <div class="body">
-              <div class="lab">保存歌词</div>
-              <div class="sub">下载完成后在歌曲旁写入同名 .lrc 文件</div>
+              <div class="lab">下载歌词</div>
+              <div class="sub">下载完成后写入同名 .lrc，并把歌词内嵌进歌曲标签</div>
             </div>
             <button
               class="switch"
               :class="{ on: settingsState.downloadLyrics }"
               role="switch"
               :aria-checked="settingsState.downloadLyrics"
-              aria-label="保存歌词"
+              aria-label="下载歌词"
               @click="updateSettings({ downloadLyrics: !settingsState.downloadLyrics })"
             />
           </div>
@@ -957,22 +1139,22 @@ async function resetSettings(): Promise<void> {
           <div v-if="show('download:cover')" class="settingrow">
             <span class="ico"><Icon name="music" :size="15" /></span>
             <div class="body">
-              <div class="lab">保存封面</div>
-              <div class="sub">同时下载专辑封面，保存为同名 .jpg</div>
+              <div class="lab">下载封面</div>
+              <div class="sub">把专辑封面一起写入歌曲的内嵌标签</div>
             </div>
             <button
               class="switch"
               :class="{ on: settingsState.downloadCover }"
               role="switch"
               :aria-checked="settingsState.downloadCover"
-              aria-label="保存封面"
+              aria-label="下载封面"
               @click="updateSettings({ downloadCover: !settingsState.downloadCover })"
             />
           </div>
         </div>
       </section>
 
-      <section id="settings-data" v-if="groupVisible('data')">
+      <section id="settings-data" v-if="sectionVisible('data')">
         <div class="group-title">
           <span class="cn">数据与存储</span>
           <span class="en">Data</span>
@@ -988,6 +1170,7 @@ async function resetSettings(): Promise<void> {
             <Icon name="chevron" :size="14" />
           </button>
 
+          <button v-if="show('data:sync')" class="settingrow tap" @click="router.push('/sync-services')"><span class="ico"><Icon name="cloud" :size="15" /></span><div class="body"><div class="lab">同步与备份</div><div class="sub">WebDAV 手动备份与安全恢复</div></div><Icon name="chevron-right" :size="15" /></button>
           <button v-if="show('data:cloud')" class="settingrow tap" @click="router.push('/cloud')">
             <span class="ico"><Icon name="cloud" :size="15" /></span>
             <div class="body">
@@ -996,7 +1179,7 @@ async function resetSettings(): Promise<void> {
                 {{
                   authState.authenticated
                     ? `已导入 ${cloudCount} 个 · 登录为 ${displayName()}`
-                    : '未登录 · 登录后从电脑同步'
+                    : '未登录 · 登录可读取云端歌单'
                 }}
               </div>
             </div>
@@ -1074,7 +1257,7 @@ async function resetSettings(): Promise<void> {
         </div>
       </section>
 
-      <section id="settings-about" v-if="groupVisible('about')">
+      <section id="settings-about" v-if="sectionVisible('about')">
         <div class="group-title">
           <span class="cn">关于</span>
           <span class="en">About</span>
@@ -1092,15 +1275,15 @@ async function resetSettings(): Promise<void> {
           <div v-if="show('about:autoUpdate')" class="settingrow">
             <span class="ico"><Icon name="plugin" :size="15" /></span>
             <div class="body">
-              <div class="lab">插件自动更新</div>
-              <div class="sub">启动时检查已安装插件的新版本</div>
+              <div class="lab">自动更新音源</div>
+              <div class="sub">启动时自动更新有更新地址的已安装插件</div>
             </div>
             <button
               class="switch"
               :class="{ on: settingsState.pluginAutoUpdate }"
               role="switch"
               :aria-checked="settingsState.pluginAutoUpdate"
-              aria-label="插件自动更新"
+              aria-label="自动更新音源"
               @click="updateSettings({ pluginAutoUpdate: !settingsState.pluginAutoUpdate })"
             />
           </div>
@@ -1123,22 +1306,22 @@ async function resetSettings(): Promise<void> {
         </div>
       </section>
 
-      <div v-if="!hasVisibleRows" class="empty result-empty">
+      <div v-if="searching && !hasVisibleRows" class="empty result-empty">
         <div class="glyph"><Icon name="search" :size="28" /></div>
         <h3>没有匹配的设置</h3>
         <p>换个关键词试试，比如「音质」「歌词」或「日志」。</p>
         <button class="btn btn-ghost" @click="settingsQuery = ''">清空搜索</button>
       </div>
 
-      <div class="flinks">
+      <div v-if="sectionVisible('about')" class="flinks">
         <a :href="REPO_URL" target="_blank" rel="noreferrer">查看源码</a>
         <span>·</span>
         <a :href="UPSTREAM_URL" target="_blank" rel="noreferrer">上游项目</a>
         <span>·</span>
         <a :href="LICENSE_URL" target="_blank" rel="noreferrer">AGPL-3.0</a>
       </div>
-      <p class="fnote">设置只保存在本机，改动即时生效，不上传服务器。</p>
-      <p class="fnote">
+      <p v-if="sectionVisible('about')" class="fnote">设置只保存在本机，改动即时生效，不上传服务器。</p>
+      <p v-if="sectionVisible('about')" class="fnote">
         本应用仅提供插件运行框架与播放功能，不存储、不提供任何音乐源文件。音乐信息由你自行安装的合规插件提供。
       </p>
     </div>
@@ -1168,29 +1351,18 @@ async function resetSettings(): Promise<void> {
 .headline {
   margin-top: 7px;
 }
-.metal {
+.page-actions {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin: 12px var(--pad) 0;
-  font-size: 11px;
+  gap: 8px;
+}
+.page-actions .ver {
+  padding: 5px 8px;
+  border-radius: 12px;
+  background: var(--surface-2);
   color: var(--ink-4);
-  letter-spacing: 0.02em;
-}
-.metal .live {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--tint);
-  box-shadow: 0 0 0 3px var(--tint-soft);
-}
-.metal .dot {
-  opacity: 0.6;
-}
-.metal .ver {
-  margin-left: auto;
   font-family: var(--mono);
-  letter-spacing: 0.04em;
+  font-size: 11px;
 }
 .searchfield {
   margin: 14px var(--pad) 0;
@@ -1217,25 +1389,6 @@ async function resetSettings(): Promise<void> {
   align-items: center;
   justify-content: center;
   color: var(--ink-4);
-}
-.jump {
-  padding: 16px var(--pad) 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.jump::-webkit-scrollbar {
-  display: none;
-}
-.jump .chip {
-  flex: none;
-  height: 32px;
-  padding: 0 13px;
-  position: relative;
-}
-.jump .chip::after {
-  content: '';
-  position: absolute;
-  inset: -6px 0;
 }
 .acc {
   display: flex;
@@ -1459,7 +1612,89 @@ async function resetSettings(): Promise<void> {
 .result-empty {
   padding-top: 24px;
 }
+.settings-directory {
+  margin-top: 16px;
+}
+.directory-row {
+  min-height: 70px;
+}
+.directory-row .ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+}
+.directory-row .val {
+  max-width: 92px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+.directory-note {
+  margin: 12px var(--pad) 0;
+  color: var(--ink-4);
+  font-size: 11px;
+  line-height: 1.7;
+  text-align: center;
+}
 .result-empty .btn {
   margin-top: 4px;
+}
+
+@media (min-width: 768px) {
+  .scroll {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    column-gap: 28px;
+    padding-left: max(var(--pad), calc((100% - 1000px) / 2));
+    padding-right: max(var(--pad), calc((100% - 1000px) / 2));
+  }
+  .navrow,
+  .phead,
+  .searchfield,
+  .result-empty,
+  .flinks,
+  .fnote {
+    grid-column: 1 / -1;
+  }
+  .navrow { padding-top: 12px; }
+  .scroll > section { min-width: 0; }
+  .scroll > section .group-title {
+    padding-left: 0;
+    padding-right: 0;
+    padding-top: 18px;
+  }
+  .scroll > section .pgrp,
+  .scroll > section .acc {
+    margin-left: 0;
+    margin-right: 0;
+  }
+  .settings-directory {
+    grid-column: 1 / -1;
+  }
+  .directory-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 20px;
+    background: transparent;
+    border: 0;
+    overflow: visible;
+  }
+  .directory-grid .directory-row {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+  }
+  .scroll.detail-view > section:not(.settings-directory) {
+    grid-column: 1 / -1;
+    width: min(100%, 760px);
+    margin: 0 auto;
+  }
+  .result-empty {
+    width: min(100%, 560px);
+    margin: 24px auto 0;
+  }
+  .flinks { padding-top: 30px; }
 }
 </style>

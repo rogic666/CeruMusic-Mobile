@@ -13,6 +13,8 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -141,6 +143,8 @@ public class MediaPlaybackService extends Service {
     }
 
     private MediaSession mediaSession;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
     private PowerManager.WakeLock wakeLock;
     private String title = "澜音";
     private String artist = "";
@@ -150,6 +154,15 @@ public class MediaPlaybackService extends Service {
     private String colorOsLyric;
     private boolean lyricsEnabled = true;
     private boolean lyricsTranslation = true;
+    /**
+     * 岛歌词兼容：有些系统岛/车机不读 Lyricon，只认媒体信息里的标题。
+     * 打开后把当前歌词行写进标题，歌名挪到专辑位。
+     */
+    private boolean islandCompat = false;
+    /** 上一次写进媒体标题的歌词行，用来避免每帧都重建通知。 */
+    private String islandLine = "";
+    /** 岛歌词那张实时更新通知；媒体卡片仍归 NOTIFICATION_ID 所有。 */
+    private IslandLyricNotifier islandNotifier;
     private LyriconProvider lyriconProvider;
     private long lyricGeneration = 0;
     /** 上一次成功同步给 Lyricon 的播放状态与位置。 */
@@ -161,13 +174,38 @@ public class MediaPlaybackService extends Service {
     private String loadingArtworkUrl = "";
     private boolean playing = false;
     private boolean pauseOnNoisy = true;
+    private boolean mixWithOthers = true;
+    private boolean focusHeld = false;
+    private long focusRequestedAt = 0;
     private boolean foregroundStarted = false;
     private long position = 0;
     private long positionBaseRealtime = 0;
     private long duration = 0;
+    /** 当前曲目标识：换歌时进度必须重置，不能被「stale progress」守卫吞掉。 */
+    private String songKey = "";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
+
+    /** Mixing is the safe default. Early focus losses are ignored because some
+     * OEMs/WebView sessions report a loss immediately after requesting focus. */
+    private final AudioManager.OnAudioFocusChangeListener audioFocusListener = change -> {
+        if (mixWithOthers) return;
+        long elapsed = SystemClock.elapsedRealtime() - focusRequestedAt;
+        if (elapsed < 2500) {
+            recordDiagnostic("audioFocus", "ignore early loss " + change);
+            return;
+        }
+        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            recordDiagnostic("audioFocus", "duck " + change);
+            return;
+        }
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            focusHeld = false;
+            recordDiagnostic("audioFocus", "lost " + change + ", pause");
+            if (playing) emit("pause");
+        }
+    };
 
     /** Wired/Bluetooth audio disconnected: pause when the user enabled it. */
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
@@ -198,6 +236,17 @@ public class MediaPlaybackService extends Service {
         public void run() {
             if (!playing || !lyricsEnabled || lyricLines.isEmpty()) return;
             pushLyriconState(false);
+            if (islandCompat) {
+                String line = lyricAt(currentPosition());
+                if (!line.equals(islandLine)) {
+                    islandLine = line;
+                    if (islandNotifier != null) {
+                        islandNotifier.update(line, title, artist, artwork, playing, currentPosition(), duration);
+                        recordDiagnostic("island", "line→" + line);
+                    }
+                    refreshNotification();
+                }
+            }
             mainHandler.postDelayed(this, LYRICON_TICK_MS);
         }
     };
@@ -211,6 +260,8 @@ public class MediaPlaybackService extends Service {
     public void onCreate() {
         super.onCreate();
         createChannel();
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        islandNotifier = new IslandLyricNotifier(this);
         PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (powerManager != null) {
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CeruMusic:Playback");
@@ -274,12 +325,12 @@ public class MediaPlaybackService extends Service {
             if (intent != null) {
                 long next = intent.getLongExtra("position", position);
                 long nativePos = currentPosition();
-                // WebView timers can be throttled in the background and report
-                // an older position after the native ticker already advanced.
-                // Accepting it rewinds the shared lyric timeline to the first
-                // lines, so small gaps are clamped forward and only a large
-                // one is treated as noise; real seeks go through ACTION_SEEK.
-                if (!playing || next >= nativePos) {
+                boolean songChanged = takeSongKey(intent);
+                // 换歌后第一个进度必然是「小值」，此时旧位置毫无意义，直接采纳。
+                if (songChanged) {
+                    setPosition(next);
+                    recordDiagnostic("progress", "song switched, reset to " + next);
+                } else if (!playing || next >= nativePos) {
                     setPosition(next);
                 } else if (next > nativePos - LYRICON_SEEK_JUMP_MS) {
                     recordDiagnostic("progress", "clamp stale progress " + next + " -> " + nativePos);
@@ -290,6 +341,15 @@ public class MediaPlaybackService extends Service {
                     recordDiagnostic("progress", message);
                 }
                 if (intent.hasExtra("duration")) duration = intent.getLongExtra("duration", duration);
+                if (intent.hasExtra("islandCompat")) {
+                    boolean nextCompat = intent.getBooleanExtra("islandCompat", islandCompat);
+                    if (nextCompat != islandCompat) {
+                        islandCompat = nextCompat;
+                        islandLine = "";
+                        recordDiagnostic("island", "compat " + (islandCompat ? "on" : "off"));
+                        refreshIsland();
+                    }
+                }
             }
             updatePlaybackState();
             return START_STICKY;
@@ -303,6 +363,7 @@ public class MediaPlaybackService extends Service {
             if (intent != null) {
                 if (intent.hasExtra("position")) setPosition(intent.getLongExtra("position", position));
                 if (intent.hasExtra("duration")) duration = intent.getLongExtra("duration", duration);
+                takeSongKey(intent);
             }
             recordDiagnostic("seek", "position=" + position + " duration=" + duration);
             updatePlaybackState();
@@ -327,14 +388,23 @@ public class MediaPlaybackService extends Service {
             if (intent.hasExtra("duration")) duration = intent.getLongExtra("duration", duration);
             if (intent.hasExtra("artwork")) updateArtwork(intent.getStringExtra("artwork"));
             pauseOnNoisy = intent.getBooleanExtra("pauseOnNoisy", pauseOnNoisy);
+            mixWithOthers = intent.getBooleanExtra("mixWithOthers", mixWithOthers);
+            boolean nextIslandCompat = intent.getBooleanExtra("islandCompat", islandCompat);
+            if (nextIslandCompat != islandCompat) {
+                islandCompat = nextIslandCompat;
+                islandLine = "";
+                recordDiagnostic("island", "compat " + (islandCompat ? "on" : "off"));
+                refreshIsland();
+            }
             playing = intent.getBooleanExtra("playing", playing);
             long next = intent.getLongExtra("position", currentPosition());
             long nativePos = currentPosition();
+            boolean songChanged = takeSongKey(intent);
             // Start/pause and explicit seeks may set any position. A plain
             // update that falls behind the native estimate means the WebView
             // timer was throttled; clamping forward keeps the shared lyric
             // timeline moving instead of replaying the first lines.
-            if (ACTION_START.equals(action) || !playing || next >= nativePos) {
+            if (ACTION_START.equals(action) || songChanged || !playing || next >= nativePos) {
                 setPosition(next);
             } else if (next > nativePos - LYRICON_SEEK_JUMP_MS) {
                 recordDiagnostic("progress", "clamp stale update " + next + " -> " + nativePos);
@@ -354,9 +424,9 @@ public class MediaPlaybackService extends Service {
             emit("next");
         }
 
-        if (ACTION_START.equals(action) || ACTION_UPDATE.equals(action)
-                || ACTION_TOGGLE.equals(action) || ACTION_PREVIOUS.equals(action)
-                || ACTION_NEXT.equals(action)) {
+        if (ACTION_START.equals(action) || ACTION_UPDATE.equals(action) || ACTION_TOGGLE.equals(action)
+                || ACTION_PREVIOUS.equals(action) || ACTION_NEXT.equals(action)) {
+            if (ACTION_START.equals(action) || ACTION_UPDATE.equals(action)) updateAudioFocus();
             startAsForeground();
             if (pendingLyrics != null) {
                 String payload = pendingLyrics;
@@ -376,12 +446,49 @@ public class MediaPlaybackService extends Service {
         positionBaseRealtime = SystemClock.elapsedRealtime();
     }
 
+    /**
+     * 更新当前曲目标识，返回 true 表示换歌了。
+     * 换歌后上一首的 position 已经没有任何意义，必须允许它「倒退」。
+     */
+    private boolean takeSongKey(Intent intent) {
+        String next = intent != null ? intent.getStringExtra("id") : null;
+        if (next == null || next.isEmpty() || next.equals(songKey)) return false;
+        songKey = next;
+        return true;
+    }
+
     private long currentPosition() {
         if (!playing) return position;
         long elapsed = Math.max(0, SystemClock.elapsedRealtime() - positionBaseRealtime);
         long value = position + elapsed;
         if (duration > 0) value = Math.min(value, duration);
         return value;
+    }
+
+    /** 当前位置对应的歌词行；还没唱到第一句时返回空串。 */
+    private String lyricAt(long pos) {
+        String text = "";
+        for (int i = 0; i < lyricLines.size(); i++) {
+            LyricLineData line = lyricLines.get(i);
+            if (line.start > pos) break;
+            text = line.text;
+        }
+        return text == null ? "" : text;
+    }
+
+    /**
+     * 岛歌词开关、歌词负载或曲目变化后，把当前行刷新到实时通知上。
+     * 关掉开关或没有歌词时撤掉这张卡片。
+     */
+    private void refreshIsland() {
+        if (islandNotifier == null) return;
+        if (!islandCompat) {
+            islandNotifier.hide();
+            return;
+        }
+        String line = lyricAt(currentPosition());
+        islandLine = line;
+        islandNotifier.update(line, title, artist, artwork, playing, currentPosition(), duration);
     }
 
     private void updateTicker() {
@@ -482,6 +589,17 @@ public class MediaPlaybackService extends Service {
                 );
 
         if (artwork != null) builder.setLargeIcon(artwork);
+
+        // 媒体卡片本身也带上当前歌词：系统岛通常优先展示这条媒体卡片，
+        // API 36 起 shortCriticalText 就是卡片/岛上的主文案。
+        if (islandCompat && lyricsEnabled && playing && Build.VERSION.SDK_INT >= 36) {
+            try {
+                String line = lyricAt(currentPosition());
+                if (!line.isEmpty()) builder.setShortCriticalText(line);
+            } catch (Throwable ignored) {
+            }
+        }
+
         if (duration > 0) {
             int progress = (int) Math.min(
                     1000L,
@@ -517,8 +635,14 @@ public class MediaPlaybackService extends Service {
             lyricsEnabled = data.optBoolean("enabled", true);
             lyricsTranslation = data.optBoolean("translation", true);
             String nextId = data.optString("id", "");
-            if (!nextId.equals(mediaId)) lyricGeneration += 1;
-            mediaId = nextId;
+            // 歌词负载里的 id 必须和播放卡（MediaSession）用的是同一个标识。
+            // 以前这里直接覆盖 mediaId，换歌后两边一改一改地抖动，
+            // 系统 UI 就把歌词绑到了上一张卡片上，表现为「不上岛」。
+            if (!nextId.isEmpty() && !nextId.equals(mediaId)) {
+                recordDiagnostic("lyrics", "id drift " + mediaId + " -> " + nextId);
+                lyricGeneration += 1;
+                mediaId = nextId;
+            }
             title = data.optString("title", title);
             artist = data.optString("artist", artist);
             album = data.optString("album", "");
@@ -566,18 +690,22 @@ public class MediaPlaybackService extends Service {
                         + " last=" + (lyricLines.isEmpty() ? 0 : lyricLines.get(lyricLines.size() - 1).end)
                         + " enabled=" + lyricsEnabled);
             }
-        } catch (Exception ignored) {
+        } catch (Exception error) {
+            recordDiagnostic("lyrics", "parse failed: " + error);
         }
 
         if (lyricsEnabled && !lyricLines.isEmpty()) {
             publishLyriconSong();
             colorOsLyric = buildColorOsLyric();
         } else {
+            recordDiagnostic("lyrics", "cleared: enabled=" + lyricsEnabled
+                    + " lines=" + lyricLines.size());
             clearLyriconSong();
         }
         updateMetadata();
         updatePlaybackState();
         refreshNotification();
+        refreshIsland();
     }
 
     private void ensureLyricon() {
@@ -599,8 +727,10 @@ public class MediaPlaybackService extends Service {
             provider.setAutoSync(true);
             provider.register();
             lyriconProvider = provider;
-        } catch (Throwable ignored) {
+            recordDiagnostic("lyricon", "provider ready");
+        } catch (Throwable error) {
             lyriconProvider = null;
+            recordDiagnostic("lyricon", "provider unavailable: " + error);
         }
     }
 
@@ -653,7 +783,10 @@ public class MediaPlaybackService extends Service {
             return;
         }
         ensureLyricon();
-        if (lyriconProvider == null) return;
+        if (lyriconProvider == null) {
+            recordDiagnostic("lyricon", "skip publish: no provider");
+            return;
+        }
         try {
             List<RichLyricLine> lines = new ArrayList<>(lyricLines.size());
             for (LyricLineData line : lyricLines) {
@@ -686,7 +819,8 @@ public class MediaPlaybackService extends Service {
             player.setSong(song);
             recordDiagnostic("lyricon", "setSong lines=" + lines.size()
                     + " words=" + countWords()
-                    + " id=" + song.getId() + " duration=" + song.getDuration());
+                    + " id=" + song.getId() + " mediaId=" + mediaId
+                    + " duration=" + song.getDuration());
             try {
                 player.setPositionUpdateInterval((int) LYRICON_TICK_MS);
             } catch (Throwable ignored) {
@@ -697,7 +831,8 @@ public class MediaPlaybackService extends Service {
             pushLyriconState(true);
             mainHandler.removeCallbacks(lyricTicker);
             if (playing) mainHandler.post(lyricTicker);
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            recordDiagnostic("lyricon", "publish failed: " + error);
         }
     }
 
@@ -828,10 +963,12 @@ public class MediaPlaybackService extends Service {
 
     private void updateMetadata() {
         if (mediaSession == null) return;
+        String displayTitle = title;
+        String displayAlbum = album;
         MediaMetadata.Builder metadata = new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_TITLE, displayTitle)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, displayAlbum)
                 .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, duration);
         if (lyricsEnabled && colorOsLyric != null) {
@@ -980,8 +1117,49 @@ public class MediaPlaybackService extends Service {
         }
     }
 
+    /** Request exclusive focus only when the user turns the mix switch off.
+     * A denied request never pauses playback; playback continues without focus. */
+    private void updateAudioFocus() {
+        if (playing && !mixWithOthers) {
+            if (focusHeld || audioManager == null) return;
+            focusRequestedAt = SystemClock.elapsedRealtime();
+            int result;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (audioFocusRequest == null) {
+                    AudioAttributes attributes = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(attributes)
+                            .setOnAudioFocusChangeListener(audioFocusListener)
+                            .build();
+                }
+                result = audioManager.requestAudioFocus(audioFocusRequest);
+            } else {
+                result = audioManager.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            focusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            recordDiagnostic("audioFocus", "exclusive request " + result + (focusHeld ? "" : ", continue without focus"));
+        } else {
+            abandonAudioFocus();
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager != null && focusHeld) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            } else {
+                audioManager.abandonAudioFocus(audioFocusListener);
+            }
+        }
+        focusHeld = false;
+    }
+
     private void stopPlayback() {
         playing = false;
+        abandonAudioFocus();
         mainHandler.removeCallbacks(progressTicker);
         destroyLyricon();
         updateWakeLock();
@@ -1009,7 +1187,9 @@ public class MediaPlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        abandonAudioFocus();
         mainHandler.removeCallbacks(progressTicker);
+        if (islandNotifier != null) islandNotifier.hide();
         destroyLyricon();
         artworkExecutor.shutdownNow();
         try {

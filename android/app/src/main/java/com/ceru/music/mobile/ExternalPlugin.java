@@ -1,6 +1,7 @@
 package com.ceru.music.mobile;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -20,7 +21,9 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import androidx.activity.result.ActivityResult;
 
 import java.io.File;
 import java.net.URI;
@@ -54,19 +57,66 @@ public class ExternalPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void installApk(PluginCall call) {
-        String fileName = call.getString("fileName");
-        if (fileName == null || fileName.isEmpty()) {
-            call.reject("安装包文件名不能为空");
+    public void openAuth(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.isEmpty()) {
+            call.reject("登录地址为空");
             return;
         }
         try {
-            File dir = new File(getContext().getExternalFilesDir(Environment.DIRECTORY_MUSIC), "");
-            File file = new File(dir, fileName);
-            String root = dir.getCanonicalPath() + File.separator;
-            if (!file.getCanonicalPath().startsWith(root)) {
-                call.reject("安装包不在下载目录内");
+            URI uri = new URI(url);
+            String scheme = uri.getScheme();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                call.reject("只支持 HTTP/HTTPS 登录页");
                 return;
+            }
+            Intent intent = new Intent(getActivity(), OAuthActivity.class).putExtra("url", url);
+            startActivityForResult(call, intent, "oauthResult");
+        } catch (Exception error) {
+            call.reject(error.getMessage() == null ? "无法打开登录页" : error.getMessage());
+        }
+    }
+
+    @ActivityCallback
+    public void oauthResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        JSObject ret = new JSObject();
+        Intent data = result.getResultCode() == Activity.RESULT_OK ? result.getData() : null;
+        if (data != null && data.getData() != null) {
+            ret.put("url", data.getData().toString());
+        } else {
+            ret.put("cancelled", true);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void installApk(PluginCall call) {
+        String fileName = call.getString("fileName");
+        String path = call.getString("path");
+        if ((fileName == null || fileName.isEmpty()) && (path == null || path.isEmpty())) {
+            call.reject("安装包文件名或路径不能为空");
+            return;
+        }
+        try {
+            File file;
+            if (path != null && !path.isEmpty()) {
+                file = new File(path);
+                String external = getContext().getExternalFilesDir(null).getCanonicalPath() + File.separator;
+                String internal = getContext().getFilesDir().getCanonicalPath() + File.separator;
+                String resolved = file.getCanonicalPath();
+                if (!resolved.startsWith(external) && !resolved.startsWith(internal)) {
+                    call.reject("安装包不在应用更新目录内");
+                    return;
+                }
+            } else {
+                File dir = new File(getContext().getExternalFilesDir(Environment.DIRECTORY_MUSIC), "");
+                file = new File(dir, fileName);
+                String root = dir.getCanonicalPath() + File.separator;
+                if (!file.getCanonicalPath().startsWith(root)) {
+                    call.reject("安装包不在下载目录内");
+                    return;
+                }
             }
             if (!file.exists()) {
                 call.reject("安装包不存在，请重新下载");
